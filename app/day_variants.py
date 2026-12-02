@@ -52,7 +52,7 @@ def capture(state,day):
     entries={(a['teacherId'],a.get('first',1),a.get('last',8),a.get('reason',''))
              for a in state['absences'] if a['start']<=day<=a['end']}
     lessons=sorted(lessons_for_day(state,day),key=lambda l:l['id'])
-    conditions=list(state.get('assistantConditions',{}).get(day,[]))
+    conditions=[r for r in state.get('assistantConditions',{}).get(day,[]) if r['type']!='teacher_absence']
     if not any(r['type']=='allow_class_gaps' for r in conditions) and gap_details(state,lessons):
         conditions.append({'type':'allow_class_gaps'})
     return {'lessons':lessons,
@@ -114,6 +114,7 @@ def use(state,day,variant):
     state['dayBases'][day]=deepcopy(variant['base'])
     state['days'][day]=deepcopy(variant['lessons'])
     state.setdefault('assistantConditions',{})[day]=deepcopy(variant['conditions'])
+    state.get('dayRequirements',{}).pop(day,None)
     state.setdefault('dayNotices',{})[day]=list(variant['notices'])
     if 'extras' in variant:
         if variant['extras'] is None:state.get('externalDays',{}).pop(day,None)

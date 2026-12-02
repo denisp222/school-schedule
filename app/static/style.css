@@ -825,6 +825,18 @@ dialog::backdrop {
 .form-grid { display: grid; gap: 13px; }
 .form-grid.two { grid-template-columns: 1fr 1fr; }
 .form-grid.three { grid-template-columns: 1fr 1fr 1fr; }
+.day-requirements p { margin: 0; }
+.day-requirements .form-grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.day-requirements .input { min-width: 0; }
+.day-requirement-list { margin: 0; padding: 0; list-style: none; }
+.day-requirement-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
 .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .field > span, .field-label {
   color: var(--ink-2); font-size: 11.5px; font-weight: 650;

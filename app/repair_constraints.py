@@ -2,8 +2,7 @@
 from collections import defaultdict, Counter
 from copy import deepcopy
 from time import perf_counter
-from .model import lessons_for_day, indexes, is_absent, unavailable, gap_slots, must_be_first, diff_lessons, parse_date,period_allowed,eighth_exception,paired_subjects
-from .commitments import teacher_busy,room_busy
+from .model import absence_periods, lessons_for_day, indexes, unavailable, gap_slots, diff_lessons, parse_date, period_allowed, paired_subjects
 from .technology import groups_for,student_count
 from .day_preferences import profiles,score as pupil_score,add_costs,quality_key,MOVE_COST,late_count
 from .model import slot_feasible
@@ -92,9 +91,36 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
     pins.update({l['id']:l['period'] for l in before if l.get('classHour')})
     pins.update({l['id']:(l.get('technologyJoint') or l['joint'])['period'] for l in before if l.get('joint') or l.get('technologyJoint')})
     replacements={r['lessonId'] for r in conditions if r['type']=='replace_teacher'}
+    sequences=[row['lessonIds'] for row in conditions if row['type']=='consecutive_lessons']
+    sequence_ids={ident for sequence in sequences for ident in sequence}
     from .commitments import occupancy
     external=occupancy(state,day)
+    absence_slots={(t['id'],p) for t in state['teachers'] for p in absence_periods(state,t['id'],day)}
     unit_counts={};has_capacity=any(r.get('capacity') for r in state['rooms'])
+
+    def teacher_blocked(ident,period):
+        return (ident in teacher_ids or (ident,period) in absence_slots or (ident,period) in external['teachers']
+                or unavailable(ix['teachers'][ident],weekday,period))
+
+    reserved_teachers, reserved_groups, reserved_rooms = defaultdict(set), defaultdict(set), defaultdict(set)
+    for lesson in before:
+        ident=lesson['id']
+        if ident not in pins or cancelled_for_absence(state,lesson,day):continue
+        period=pins[ident]
+        for teacher in lesson['teacherIds']:
+            reserved_teachers[teacher,period].add(ident)
+        for cid in lesson['classIds']:
+            for group in groups_for(lesson,cid):reserved_groups[cid,group,period].add(ident)
+        forced=placements.get(ident,{}).get('roomIds')
+        if forced is None and (lesson.get('classHour') or (lesson.get('joint') or lesson.get('technologyJoint') or {}).get('roomId')):
+            forced=lesson['roomIds']
+        for room in forced or ():reserved_rooms[room,period].add(ident)
+
+    def displaced(lesson,period):
+        ident=lesson['id']
+        return (any(reserved_teachers[t,period]-{ident} for t in lesson['teacherIds'])
+                or any(reserved_groups[c,g,period]-{ident} for c in lesson['classIds'] for g in groups_for(lesson,c)))
+
     def rooms_for(unit,p,locked,forced):
         fixed_room=required_room(state,unit)
         if unit.get('classHour') and not fixed_room:return []
@@ -103,7 +129,10 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
         count=unit_counts[id(unit)]
         def suitable(r):
             room=ix['rooms'][r]
-            return room_allowed(state,unit,room) and not unavailable(room,weekday,p) and (r,p) not in external['rooms'] and (unit.get('classHour') or not room.get('subjectIds') or unit['subjectId'] in room['subjectIds']) and (not room.get('capacity') or count is None or count<=room['capacity'])
+            return (not reserved_rooms[r,p]-{unit['id']} and room_allowed(state,unit,room)
+                    and not unavailable(room,weekday,p) and (r,p) not in external['rooms']
+                    and (unit.get('classHour') or not room.get('subjectIds') or unit['subjectId'] in room['subjectIds'])
+                    and (not room.get('capacity') or count is None or count<=room['capacity']))
         if forced is not None:return [forced] if all(suitable(r) for r in forced) else []
         options=[current] if all(suitable(r) for r in current) else []
         if locked or fixed_room or len(current)>1 or not allow_room_changes:return options
@@ -111,9 +140,10 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
         free=[(rid,) for rid in sorted(ix['rooms'])
               if suitable(rid) and (rid,)!=current]
         return options+free
-    def absent(t,p):return t in teacher_ids or is_absent(state,t,day,p) or unavailable(ix['teachers'][t],weekday,p) or (t,p) in external['teachers']
     blocked_pairs={(c,l['subjectId'],t) for l in before for c in l['classIds'] for t in l['teacherIds']
-                   if (c,l['subjectId']) in paired and absent(t,l['period'])}
+                   if (c,l['subjectId']) in paired and (teacher_blocked(t,l['period']) or reserved_teachers[t,l['period']]-{l['id']}
+                       or any(reserved_groups[c,g,l['period']]-{l['id']} for g in groups_for(l,c)))}
+    periods_by_lesson={}
     for old in before:
         hour_parents=None
         if old.get('classHour'):
@@ -133,16 +163,17 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
             units.append((old,unit)); n=len(units); options=[]
             unit_hint=next((row for row in hinted_rows if (row['id']==old['id'] or row.get('splitFrom')==old['id']) and set(unit['teacherIds']).issubset(row['teacherIds'])),None)
             hint_period=unit_hint['period'] if unit_hint else None
-            blocked=any(absent(t,old['period']) for t in unit['teacherIds'])
+            blocked=displaced(unit,old['period']) or any(teacher_blocked(t,old['period']) for t in unit['teacherIds'])
             pair_blocked=any((c,unit['subjectId'],t) in blocked_pairs for c in unit['classIds'] for t in unit['teacherIds'])
-            cancellation=model.new_bool_var(f'cancel{n}') if ((blocked or pair_blocked or _allow_drop) and old['id'] not in pins and old['id'] not in replacements
+            cancellation=model.new_bool_var(f'cancel{n}') if ((blocked or pair_blocked or _allow_drop) and old['id'] not in pins and old['id'] not in replacements and old['id'] not in sequence_ids
                 or cancelled_for_absence(state,old,day)) else None
             if cancellation is not None:loss.append(cancellation*len(unit['teacherIds']))
             for c in unit['classIds']:
                 for g in groups_for(unit,c):original_subject[c,g,unit['subjectId']]+=1
             for p in range(1,periods+1):
                 if _placements is not None and placement_slots.get((old['id'],tuple(unit['teacherIds'])))!=p:continue
-                if not slot_feasible(state,unit,weekday,p,date=day,index=ix,check_rooms=False,extra_absent=teacher_ids):continue
+                if displaced(unit,p) or not slot_feasible(state,unit,weekday,p,date=day,index=ix,check_rooms=False,
+                        extra_absent=teacher_ids,absence_slots=absence_slots,external_slots=external):continue
                 if old['id'] in pins and p!=pins[old['id']]:continue
                 if any(rule and not rule['first']<=p<=rule['last'] for c in unit['classIds'] for g in groups_for(unit,c)
                        for rule in [group_rules.get((c,g),class_rules.get(c))]):continue
@@ -184,6 +215,17 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
             model.add_exactly_one([v for v,p in options]+([cancellation] if cancellation is not None else []))
             if cancellation is not None:model.add_hint(cancellation,int(unit_hint is None or not options))
             choices.append((options,cancellation))
+            if old['id'] in sequence_ids:
+                when=model.new_int_var(1,periods,f'sequence_time_{n}')
+                model.add(when==sum(v*p for v,p in options))
+                periods_by_lesson[old['id']]=when
+    for sequence in sequences:
+        if any(ident not in periods_by_lesson for ident in sequence):return None
+        times=[periods_by_lesson[ident] for ident in sequence]
+        first=model.new_int_var(1,periods,'sequence_start')
+        last=model.new_int_var(1,periods,'sequence_end')
+        model.add_min_equality(first,times);model.add_max_equality(last,times)
+        model.add(last-first==len(sequence)-1)
     from .academic import bind_daily
     bind_daily(model,units,choices,state,day)
     occupancy={}
@@ -338,4 +380,4 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
         else:after.extend(parts)
     after.sort(key=lambda l:(l['period'],l['id']));changes=diff_lessons(before,after)
     gaps=lambda ls,kind:sum(len(gap_slots([l['period'] for l in ls if r['id'] in l['teacherIds' if kind=='teachers' else 'classIds'] and (kind=='teachers' or g in groups_for(l,r['id']))])) for r in state[kind] for g in ([0] if kind=='teachers' else [0,1]))
-    return {'status':'ok' if changes else 'unchanged','date':day,'before':before,'after':after,'changes':changes,'cancelled':cancelled,'otherDays':{},'otherChanges':{},'groupLosses':group_losses,'warnings':([f'Отменено занятий: {len(cancelled)}.'] if cancelled else [])+([f'Отменено занятий отдельных групп: {len(group_losses)}.'] if group_losses else []),'message':'Проверены пересечения, доступность и окна.','allowOtherDays':False,'variant':variant,'title':'Перестановки без новых окон','search':search,'absentTeachers':sorted({t for t in ix['teachers'] if t in teacher_ids or any(is_absent(state,t,day,p) for p in range(1,periods+1))}),'stats':{'seconds':round(perf_counter()-started,3),'moved':changed_assignments(movement_before,after),'cancelled':len(cancelled),'groupSplits':splits,'groupLosses':len(group_losses),'lostHours':sum(len(l['teacherIds']) for l in cancelled)+len(group_losses),'teacherGapsBefore':gaps(before,'teachers'),'teacherGapsAfter':gaps(after,'teachers'),'classGapsBefore':gaps(before,'classes'),'classGapsAfter':gaps(after,'classes'),'youngerLate':late_count(state,after,weekday,conditions),'studentPreference':pupil_score(state,after,weekday,conditions)}}
+    return {'status':'ok' if changes else 'unchanged','date':day,'before':before,'after':after,'changes':changes,'cancelled':cancelled,'otherDays':{},'otherChanges':{},'groupLosses':group_losses,'warnings':([f'Отменено занятий: {len(cancelled)}.'] if cancelled else [])+([f'Отменено занятий отдельных групп: {len(group_losses)}.'] if group_losses else []),'message':'Проверены пересечения, доступность и окна.','allowOtherDays':False,'variant':variant,'title':'Перестановки без новых окон','search':search,'absentTeachers':sorted({t for t in ix['teachers'] if t in teacher_ids or any((t,p) in absence_slots for p in range(1,periods+1))}),'stats':{'seconds':round(perf_counter()-started,3),'moved':changed_assignments(movement_before,after),'cancelled':len(cancelled),'groupSplits':splits,'groupLosses':len(group_losses),'lostHours':sum(len(l['teacherIds']) for l in cancelled)+len(group_losses),'teacherGapsBefore':gaps(before,'teachers'),'teacherGapsAfter':gaps(after,'teachers'),'classGapsBefore':gaps(before,'classes'),'classGapsAfter':gaps(after,'classes'),'youngerLate':late_count(state,after,weekday,conditions),'studentPreference':pupil_score(state,after,weekday,conditions)}}

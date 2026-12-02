@@ -32,6 +32,7 @@
 !/tests/test_updates.py
 !/tests/test_composite_requests.py
 !/tests/test_day_workflows.py
+!/tests/test_day_requirements.py
 !/tests/test_constraints_and_transfer.py
 !/tests/test_annual_and_update_flow.py
 !/tests/test_program_and_academic.py

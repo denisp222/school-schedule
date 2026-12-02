@@ -49,6 +49,11 @@ class Pin(StrictModel):
     period: Period
 
 
+class Consecutive(StrictModel):
+    type: Literal['consecutive_lessons']
+    lessonIds: list[str] = Field(min_length=2,max_length=8)
+
+
 class Placement(StrictModel):
     type: Literal['place_lesson']
     lessonId: str
@@ -148,7 +153,7 @@ class AllowTechnology(StrictModel):
     classIds: list[str] = Field(max_length=40)
 
 
-Action = Annotated[Absence | ClassDay | Pin | Placement | Room | Cancel | CancelIndividual | ReplaceTeacher | TeacherWindow | Join | Eighth | ClassHour | GroupDay | JoinTechnology | AllowTechnology | AllowClassGaps, Field(discriminator='type')]
+Action = Annotated[Absence | ClassDay | Pin | Consecutive | Placement | Room | Cancel | CancelIndividual | ReplaceTeacher | TeacherWindow | Join | Eighth | ClassHour | GroupDay | JoinTechnology | AllowTechnology | AllowClassGaps, Field(discriminator='type')]
 
 
 class Interpretation(StrictModel):
@@ -170,6 +175,7 @@ SYSTEM = '''Ты помощник завуча. Ты ТОЛЬКО перевод
 Не расширяй частичное отсутствие на весь день. Только если сказано «весь день» или не указано время, first=1,last=8.
 {"type":"class_day","classId":"id","first":2,"last":7} класс ОБЯЗАТЕЛЬНО начинает с first, заканчивает НЕ ПОЗЖЕ last.
 {"type":"pin_lesson","lessonId":"id","period":3} конкретный существующий урок поставить и закрепить на номере period.
+{"type":"consecutive_lessons","lessonIds":["id1","id2"]} провести указанные уроки одного класса у одного учителя подряд. Предметы могут отличаться. Используй уроки выбранного дня и не угадывай их номера: время подберёт алгоритм. Если нужного предмета в этот день нет, сообщи, какие подходящие уроки есть.
 {"type":"room_unavailable","roomId":"id","first":1,"last":8} кабинет недоступен.
 {"type":"cancel_lesson","lessonId":"id"} отменить конкретный урок ТОЛЬКО по явному указанию пользователя.
 {"type":"replace_teacher","lessonId":"id","originalTeacherId":"id","teacherId":"id"} разовая замена по явной просьбе. Предмет и класс прежние. Новый учитель должен вести этот предмет по subjectIds. Укажи конкретные уроки выбранной даты, по одному действию на урок. Если названы несколько возможных учителей, уточни, кого согласовать. Отсутствие учителя само по себе не разрешает замену. Перед расчётом приложение отдельно попросит разрешение.
@@ -200,7 +206,7 @@ verifiedActions — явные условия, уже сопоставленны
 Если фамилия, урок или дата неоднозначны, добавь вопрос, не угадывай. Выбранная дата фиксирована;
 при просьбе о другой дате попроси выбрать эту дату над полем запроса, actions оставь пустым.
 В уточняющем диалоге верни ВСЕ действующие условия предыдущих сообщений с учётом исправлений.
-Включай existingDayConditions, если пользователь явно не попросил снять конкретное условие.
+Сохранённые настройки из existingDayConditions автоматически учитываются при подборе. Для снятия предложи открыть «Условия дня».
 Уже сохранённое отсутствие нельзя удалить просьбой: предложи раздел «Отсутствия» и укажи это в unsupported.
 Неподдержанное ОБЯЗАТЕЛЬНО перечисляй в unsupported, не подменяй похожим действием:
 новый предмет/урок (кроме согласованного классного часа), замена преподавателем другого предмета, новое деление на группы, годовая генерация,
@@ -261,6 +267,7 @@ def ground_joint_refusal(raw,state,day,message,history=()):
 
 def messages_for(state, day, message, history, *, full_context=False, verified_history=None):
     from .class_hours import leader_map,leader_room
+    from .day_conditions import requirements_for
     if not isinstance(message, str) or not message.strip() or len(message) > 4000:
         raise AssistantError('Напишите просьбу длиной до 4000 символов.')
     if not isinstance(history, list) or len(history) > 10:
@@ -291,7 +298,7 @@ def messages_for(state, day, message, history, *, full_context=False, verified_h
                'classes': catalog('classes'),
                'subjects': catalog('subjects'),
                'rooms': catalog('rooms'),
-               'existingDayConditions': state.get('assistantConditions', {}).get(day, []),
+               'existingDayConditions': requirements_for(state,day),
                'lessons': [safe_lesson(r) for r in selected_lessons]}
     from .commitments import matching
     from .display_labels import individual_labels
@@ -367,18 +374,19 @@ def _set_rov_time(lesson, subject, day, period):
         lesson['rovTime']={'date':day,'period':period}
 
 
-def _check_rov_time(state, day, subject, lesson, row, request_text):
+def _check_rov_time(state, day, subject, lesson, row, request_text, *, explicit=False):
     period=row['period'];weekday=parse_date(day).weekday()
     if subject_time_allowed(subject,lesson,weekday,period,day):return
-    saved = canonical_actions(state.get('assistantConditions',{}).get(day,[]))
+    from .day_conditions import requirements_for
+    saved = canonical_actions([*state.get('assistantConditions',{}).get(day,[]),*requirements_for(state,day)])
     if (is_rov(subject) and weekday==0 and
-            (canonical_actions([row])[0] in saved or requests_rov_time(state,request_text,lesson['classIds'],period))):
+            (explicit or canonical_actions([row])[0] in saved or requests_rov_time(state,request_text,lesson['classIds'],period))):
         _set_rov_time(lesson,subject,day,period)
         return
     raise AssistantError('По умолчанию «Разговоры о важном» идут первым уроком понедельника. Для переноса укажите точный номер урока на выбранный понедельник.')
 
 
-def validate_interpretation(raw, state, day, request_text='', *, replay=False):
+def validate_interpretation(raw, state, day, request_text='', *, replay=False, manual_pins=False):
     raw=compose_class_hour_steps(raw,state,day,request_text)
     try:
         parsed = Interpretation.model_validate(raw)
@@ -398,7 +406,12 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
                 raise AssistantError('Помощник неточно понял время отсутствия: указан один урок, а в ответе другой диапазон. Повторите просьбу или выберите другую модель. Расписание не изменено.')
     ix = indexes(state)
     from .joint_lessons import create,problems as joint_problems
-    lessons = {l['id']:l for l in lessons_for_day(state,day)}
+    current=lessons_for_day(state,day)
+    from .day_conditions import consecutive_lessons, recover_requested_lessons, requirements_for
+    recovered=recover_requested_lessons(state,day,[a.model_dump() for a in parsed.actions],current)
+    lessons = {l['id']:l for l in current}
+    targets={**lessons,**{l['id']:l for l in recovered}}
+    saved_conditions=[*state.get('assistantConditions',{}).get(day,[]),*requirements_for(state,day)]
     joint_sources=sources_for(lessons.values())
     sources={**lessons,**joint_sources}
     for lesson in lessons.values():
@@ -406,7 +419,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
     saved_cancels={r['lessonId'] for r in state.get('assistantConditions',{}).get(day,[]) if r['type']=='cancel_lesson'}
     cancelled_lessons={l['id']:l for l in base_for_day(state,day) if replay or l['id'] in saved_cancels}
     permits={a.lessonId for a in parsed.actions if isinstance(a,Eighth)}
-    existing_permits={r['lessonId'] for r in state.get('assistantConditions',{}).get(day,[]) if r['type']=='allow_eighth'}
+    existing_permits={r['lessonId'] for r in saved_conditions if r['type']=='allow_eighth'}
     if permits-existing_permits and not re.search(r'восьм|(?<!\d)8\s*(?:-?[ймго]+\s*)?урок',request_text.lower()):
         raise AssistantError('Восьмой урок разрешается только по вашей явной просьбе.')
     unique = set()
@@ -432,7 +445,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
             if action.replaceLessonId and (action.replaceLessonId not in sources or action.classId not in sources[action.replaceLessonId]['classIds']):
                 raise AssistantError('Заменяемый урок этого класса не найден. Проверьте предмет и дату.')
             saved=any({k:v for k,v in r.items() if v is not None}=={k:v for k,v in row.items() if v is not None}
-                      for r in state.get('assistantConditions',{}).get(day,[]))
+                      for r in saved_conditions)
             if not saved and not re.search(r'классн\w*\s+час|кл\s*/\s*ч',request_text.lower()):
                 raise AssistantError('Классный час назначается только по вашей явной просьбе.')
             try:event=create(state,day,action.classId,action.lessonId,action.replaceLessonId,action.period)
@@ -448,7 +461,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
         elif isinstance(action,(JoinTechnology,AllowTechnology)):
             if action.teacherId not in ix['teachers']:
                 raise AssistantError('Преподаватель технологии не найден.')
-            saved=state.get('assistantConditions',{}).get(day,[])
+            saved=saved_conditions
             if row not in saved and not re.search(r'технолог|\bтруд|подгрупп',request_text.lower()):
                 raise AssistantError('Объединение подгрупп технологии нужно разрешить явно.')
             if action.safetyApproved and row not in saved and not re.search(r'безопас|подтвержд|условия',request_text.lower()):
@@ -520,7 +533,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
         elif isinstance(action,ReplaceTeacher):
             from .substitutions import validate
             chosen=lessons.get(action.lessonId)
-            saved=row in state.get('assistantConditions',{}).get(day,[])
+            saved=row in saved_conditions
             if not saved and not re.search(r'замен|подмен|вместо|провед|провест|возьм',request_text.casefold()):
                 raise AssistantError('Разовая замена требует явной просьбы. Назовите уроки и преподавателя.')
             if not saved and chosen and chosen['teacherIds']!=[action.originalTeacherId]:
@@ -533,7 +546,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
         elif isinstance(action, TeacherWindow):
             if action.teacherId not in ix['teachers'] or not set(action.classIds)<=ix['classes'].keys() or len(set(action.classIds))!=len(action.classIds):
                 raise AssistantError('Для ограничения уроков уточните учителя и классы.')
-            if action.cancelOtherClasses and not replay and row not in state.get('assistantConditions',{}).get(day,[]) and not re.search(
+            if action.cancelOtherClasses and not replay and row not in saved_conditions and not re.search(
                 r'\b(?:только|остальн\w*|кроме)\b',request_text.lower()):
                 raise AssistantError('Уточните, нужно ли отменить остальные обычные уроки этого учителя.')
             _window_cancellations(lessons.values(), [row])
@@ -565,8 +578,16 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
             if action.roomId not in ix['rooms']:
                 raise AssistantError('Кабинет из ответа не найден. Уточните номер.')
             labels.append(f"Кабинет {ix['rooms'][action.roomId]['name']}: недоступен на уроках {action.first}–{action.last}")
+        elif isinstance(action,Consecutive):
+            rows=[targets.get(ident) for ident in action.lessonIds]
+            if len(set(action.lessonIds))!=len(action.lessonIds) or not consecutive_lessons(rows):
+                raise AssistantError('Для уроков подряд выберите разные занятия одного класса у одного преподавателя на эту дату.')
+            if not replay and row not in saved_conditions and not re.search(r'\bподряд\b|друг\s+за\s+друг|без\s+перерыв',request_text.lower()):
+                raise AssistantError('Укажите, какие занятия нужно поставить подряд.')
+            names=', '.join(ix['subjects'][l['subjectId']]['name'] for l in rows)
+            labels.append(f"{ix['classes'][rows[0]['classIds'][0]]['name']} · {ix['teachers'][rows[0]['teacherIds'][0]]['name']}: {names} подряд")
         else:
-            lesson = lessons.get(action.lessonId)
+            lesson = (targets if isinstance(action,Pin) else lessons).get(action.lessonId)
             if lesson is None and isinstance(action,Cancel):lesson=cancelled_lessons.get(action.lessonId)
             if not lesson:
                 raise AssistantError('Урок из ответа не найден в выбранном дне. Уточните класс, предмет и номер урока.')
@@ -575,13 +596,14 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
                 checked=deepcopy(lesson)
                 if lesson.get('joint') and action.period!=lesson['period']:
                     raise AssistantError('Для переноса совместного урока укажите вместе его классы, преподавателя и новый номер урока.')
-                _check_rov_time(state,day,ix['subjects'][lesson['subjectId']],checked,row,request_text)
+                _check_rov_time(state,day,ix['subjects'][lesson['subjectId']],checked,row,request_text,explicit=manual_pins)
                 if action.lessonId in permits:checked['eighthOn']=day
                 if not period_allowed(state,checked,action.period,parse_date(day).weekday(),date=day):
                     raise AssistantError('Такое закрепление нарушает правило восьмого урока.')
-                if lesson.get('locked') and action.period != lesson['period']:
+                if lesson.get('locked') and not lesson.get('assistantPinned') and action.period != lesson['period']:
                     raise AssistantError('Этот урок уже закреплён. Сначала измените закрепление в редакторе.')
-                labels.append(f'{title}: закрепить {action.period}-м уроком')
+                verb='вернуть и закрепить' if lesson['id'] not in lessons else 'закрепить'
+                labels.append(f'{title}: {verb} {action.period}-м уроком')
             else:
                 if lesson.get('locked'):
                     raise AssistantError('Закреплённый урок нельзя отменить через помощника. Используйте редактор.')
@@ -596,16 +618,21 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
     if len(group_keys)!=len(set(group_keys)):
         raise AssistantError('Для одной подгруппы заданы разные условия. Уточните просьбу.')
     pins = {a.lessonId for a in parsed.actions if isinstance(a, Pin)}
-    if pins & {a.lessonId for a in parsed.actions if isinstance(a, Cancel)}:
+    cancelled={a.lessonId for a in parsed.actions if isinstance(a,Cancel)}
+    if pins & cancelled:
         raise AssistantError('Один урок одновременно закреплён и отменён. Уточните просьбу.')
     joined_ids=[i for a in parsed.actions if isinstance(a,Join) for i in a.lessonIds]
-    if len(joined_ids)!=len(set(joined_ids)) or set(joined_ids)&(pins|{a.lessonId for a in parsed.actions if isinstance(a,Cancel)}):
+    if len(joined_ids)!=len(set(joined_ids)) or set(joined_ids)&(pins|cancelled):
         raise AssistantError('Один урок нельзя одновременно объединить и отменить, закрепить отдельно или включить в другое объединение.')
     tech_refs=[(r.lessonId,r.groupIndex) for a in parsed.actions if isinstance(a,JoinTechnology) for r in a.sources]
-    if len(tech_refs)!=len(set(tech_refs)) or {p for p,g in tech_refs}.intersection(joined_ids+list(pins)+[a.lessonId for a in parsed.actions if isinstance(a,Cancel)]):
+    combined=set(joined_ids)|{parent for parent,_ in tech_refs}
+    if len(tech_refs)!=len(set(tech_refs)) or {parent for parent,_ in tech_refs}&(set(joined_ids)|pins|cancelled):
         raise AssistantError('Подгруппа одновременно участвует в несовместимых действиях.')
     replacements={a.lessonId for a in parsed.actions if isinstance(a,ReplaceTeacher)}
-    if replacements.intersection(joined_ids+[a.lessonId for a in parsed.actions if isinstance(a,Cancel)]+[p for p,g in tech_refs]):
+    paired={ident for action in parsed.actions if isinstance(action,Consecutive) for ident in action.lessonIds}
+    if paired & (combined|replacements|cancelled):
+        raise AssistantError('Занятие из последовательности нельзя одновременно отменить, объединить или заменить ему преподавателя.')
+    if replacements & (combined|cancelled):
         raise AssistantError('Выберите для урока одно действие: замену учителя, отмену или объединение.')
     if any(isinstance(a,ClassHour) for a in parsed.actions):
         from .class_hours import apply as apply_class_hours
@@ -614,7 +641,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False):
         except ValueError as error:raise AssistantError(str(error)) from None
         event_ids={l['id'] for l in checked['days'][day] if l.get('classHour')}
         replaced={s['id'] for l in checked['days'][day] if l.get('classHour') for s in l['classHour']['sources']}
-        incompatible={a.lessonId for a in parsed.actions if isinstance(a,Cancel)}|set(joined_ids)|{p for p,g in tech_refs}
+        incompatible=cancelled|combined|paired
         if incompatible.intersection(replaced|event_ids):
             raise AssistantError('Первый урок одновременно заменён классным часом и отменён или объединён. Оставьте одно действие.')
     return parsed.model_dump(), labels
@@ -705,7 +732,10 @@ def prepared_state(state, day, actions):
                 work['absences'].append({'id': uuid.uuid4().hex, 'teacherId': row['teacherId'], 'start': day, 'end': day,
                                          'first': row['first'], 'last': row['last'], 'reason': 'Условия помощника'})
     _apply_individual_cancellations(work,day,actions)
+    from .day_conditions import recover_requested_lessons, release_old_pins
     current=lessons_for_day(state,day)
+    current.extend(recover_requested_lessons(state,day,actions,current))
+    release_old_pins(current,actions)
     cancelled = {r['lessonId'] for r in actions if r['type'] == 'cancel_lesson'} | _window_cancellations(current,actions)
     work['days'][day] = [l for l in current if l['id'] not in cancelled]
     from .substitutions import permissions,validate
@@ -852,7 +882,7 @@ def comparable(results, limit=3):
             and r['stats']['moved']<=_move_limit(best[3])][:limit]
 
 
-def _variants(state, day, actions, limit=3, *, allow_drop=False):
+def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False):
     from .repair_constraints import solve_day
     from .engine import repair_day
     from .solver_process import DaySolverUnavailable
@@ -879,7 +909,11 @@ def _variants(state, day, actions, limit=3, *, allow_drop=False):
         return True
 
     if allow_drop:
-        accept(solve_day(work,day,baseline=before,conditions=actions,allow_room_changes=True,_seconds=2.5,_allow_drop=True))
+        if quick:
+            accept(solve_day(work,day,baseline=before,conditions=actions,
+                             allow_room_changes=True,_seconds=.5,_allow_drop=True))
+        else:
+            accept(solve_day(work,day,baseline=before,conditions=actions,_allow_drop=True))
         return found
     # A complete main optimization is mandatory even if greedy already found
     # three candidates. Candidate count must never stop quality improvement.
@@ -946,6 +980,12 @@ def _optional_label(state, action, before):
         return f"Классный час у {ix['classes'][action['classId']]['name']} на {action.get('period') or 1}-м уроке"
     if kind in ('join_lessons','join_technology'):
         return f"Совместное занятие у {ix['teachers'][action['teacherId']]['name']} на {action['period']}-м уроке"
+    if kind=='consecutive_lessons':
+        sequence=[l for l in before if l['id'] in action['lessonIds']]
+        if not sequence:return 'Уроки подряд'
+        cls=ix['classes'][sequence[0]['classIds'][0]]['name']
+        names=', '.join(ix['subjects'][l['subjectId']]['name'] for l in sequence)
+        return f'{cls} · {names} подряд'
     lesson=next((l for l in before if l['id']==action.get('lessonId')),None)
     if lesson:
         names=', '.join(ix['classes'][c]['name'] for c in lesson['classIds'])
@@ -956,31 +996,45 @@ def _optional_label(state, action, before):
 def _partial_result(state,day,actions,solver_available):
     from .reserve_schedule import reserve
     from .solver_process import DaySolverUnavailable
-    soft={'class_day','group_day','pin_lesson','class_hour','join_lessons','join_technology'}
+    from .day_conditions import recover_requested_lessons
+    soft={'class_day','group_day','pin_lesson','consecutive_lessons','class_hour','join_lessons','join_technology'}
     hard=[r for r in actions if r['type'] not in soft]
     wishes=[r for r in actions if r['type'] in soft]
     before=lessons_for_day(state,day)
     candidates=[]
     if solver_available:
         try:candidates=_variants(state,day,hard,limit=1,allow_drop=True)
-        except DaySolverUnavailable:pass
+        except DaySolverUnavailable:solver_available=False
     if not candidates:
         result=reserve(prepared_state(state,day,hard),day)
         removed={l['id'] for l in result['cancelled']}
         hard.extend({'type':'cancel_lesson','lessonId':l['id']} for l in before
                     if l.get('classHour') and l['id'] in removed)
         candidates=[_complete_result(state,day,hard,result,before)]
+    if solver_available and 1<len(wishes)<=4:
+        # If one conflicting request makes the whole day unsatisfiable, keep
+        # the others where possible, within a small extra search budget.
+        for omitted in wishes:
+            subset=hard+[row for row in wishes if row!=omitted]
+            try:
+                if not condition_problems(state,day,hard+[omitted],candidates[0]):continue
+                options=_variants(state,day,subset,limit=1,allow_drop=True,quick=True)
+            except (DaySolverUnavailable,AssistantError):continue
+            candidates.extend(options)
+    labels_from=before+recover_requested_lessons(state,day,actions,before)
     for result in candidates:
         active=list(result['actions'])
         unfulfilled=[]
         for action in wishes:
+            if action in active:continue
             try:valid=not condition_problems(state,day,active+[action],result)
             except AssistantError:valid=False
             if valid:active.append(action)
-            else:unfulfilled.append(_optional_label(state,action,before))
+            else:unfulfilled.append(_optional_label(state,action,labels_from))
         result['actions']=canonical_actions(active)
         result['unfulfilled']=list(dict.fromkeys(unfulfilled))
-    return [result for result in candidates if not condition_problems(state,day,result['actions'],result)]
+    checked=[result for result in candidates if not condition_problems(state,day,result['actions'],result)]
+    return sorted(checked,key=lambda result:(len(result['unfulfilled']),quality_key(result['stats']),_schedule_key(result)))[:1]
 
 
 def variants(state,day,actions):
@@ -995,6 +1049,9 @@ def variants(state,day,actions):
     if isolated():
         solver_state={k:v for k,v in state.items() if k not in ('dayVariants','annualDraft','journal','importNotes','students')}
         solver_state['students']=[]
+        solver_state['journal']=[{key:r[key] for key in ('date','lessonId','movedTo','active')}
+                                 for r in state.get('journal',[]) if r.get('active') and r.get('date')==day
+                                 and r.get('movedTo') and r.get('lessonId')]
         try:results=calculate('day-variants',{'state':solver_state,'day':day,'actions':actions})
         except DaySolverUnavailable:
             results=[] if manual else _partial_result(state,day,fallback,False)
@@ -1055,30 +1112,33 @@ def _calculate_variants(state,day,actions):
     return comparable(unique.values())
 
 
+def save_absences(state,day,actions):
+    for row in actions:
+        if row['type']!='teacher_absence':continue
+        from .model import absence_periods
+        if set(range(row['first'],row['last']+1))<=absence_periods(state,row['teacherId'],day):continue
+        state['absences'].append({'id':uuid.uuid4().hex,'teacherId':row['teacherId'],'start':day,'end':day,
+                                 'first':row['first'],'last':row['last'],'reason':'Условия помощника'})
+
+
 def commit(state, day, actions, result, *, reason='Перестановки по условиям помощника', save_version=False):
+    from .day_conditions import release_old_pins,save_requirements
     errors = condition_problems(state, day, actions, result)
     if errors:
         raise AssistantError('Вариант не прошёл проверку: ' + ' '.join(errors[:3]))
     if any(l.get('classHour') for l in result['after']):
         from .class_hours import ensure_subject
         ensure_subject(state)
-    # Persist absences, not temporary changes to weekly room availability.
-    for row in actions:
-        if row['type'] == 'teacher_absence':
-            if any(a['teacherId'] == row['teacherId'] and a['start'] <= day <= a['end'] and
-                   a.get('first', 1) <= row['first'] and a.get('last', 8) >= row['last'] for a in state['absences']):
-                continue
-            state['absences'].append({'id': uuid.uuid4().hex, 'teacherId': row['teacherId'], 'start': day, 'end': day,
-                                     'first': row['first'], 'last': row['last'], 'reason': 'Условия помощника'})
+    save_absences(state,day,actions)
     state.setdefault('assistantConditions',{})[day]=deepcopy(actions)
     _apply_individual_cancellations(state,day,actions)
     apply_repair(state,deepcopy(result),reason)
     state.setdefault('dayNotices',{})[day]=[text for text in result.get('warnings',[]) if text.startswith('Классный час')]
     state['dayNotices'][day].extend('Требует проверки: '+text for text in result.get('unfulfilled',[]))
     # Pins and date-specific conditions stay visible and can be used again.
-    state.setdefault('assistantConditions', {})[day] = deepcopy(actions)
     if day not in state['days']:
         state['days'][day] = deepcopy(lessons_for_day(state, day))
+    release_old_pins(state['days'][day],actions)
     for lesson in state['days'].get(day, []):
         if any(r['type']=='allow_eighth' and r['lessonId']==lesson['id'] for r in actions):lesson['eighthOn']=day
         if any(r['type'] == 'pin_lesson' and (r['lessonId'] == lesson['id'] or r['lessonId'] == lesson.get('splitFrom')) for r in actions):
@@ -1086,7 +1146,10 @@ def commit(state, day, actions, result, *, reason='Перестановки по
                 lesson['assistantPinned'] = True
             lesson['locked'] = True
     known={l['id'] for l in base_for_day(state,day)+state['days'][day]}
-    state['assistantConditions'][day]=[r for r in actions if r['type']!='place_lesson' and (r['type']!='cancel_lesson' or r['lessonId'] in known)]
+    state['assistantConditions'][day]=[r for r in actions if r['type'] not in ('teacher_absence','place_lesson')
+                                        and (r['type']!='cancel_lesson' or r['lessonId'] in known)]
+    if 'requestedActions' in result:
+        save_requirements(state,day,[r for r in result['requestedActions'] if r['type']!='cancel_lesson' or r['lessonId'] in known])
     if save_version and (result['changes'] or result['stats'].get('externalCancelled') or any(r['type']=='teacher_absence' for r in actions)):
         from datetime import datetime
         from .day_variants import capture,save

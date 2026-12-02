@@ -61,10 +61,14 @@ def repair_problems(state, result):
     changed={result['date']:result['after'], **result.get('otherDays',{})}
     allow_gaps=any(r['type']=='allow_class_gaps' for r in state.get('assistantConditions',{}).get(result['date'],[]))
     week={d:lessons_for_day(state,d) for d in week_dates(parse_date(result['date']))}
+    from .day_conditions import recover_requested_lessons,release_old_pins
+    conditions=state.get('assistantConditions',{}).get(result['date'],[])
+    proposed=week[result['date']]
+    proposed.extend(recover_requested_lessons(state,result['date'],conditions,proposed))
+    release_old_pins(proposed,conditions)
     original_week=[l for rows in week.values() for l in rows]
     actual_week=[l for d,rows in week.items() for l in changed.get(d,rows)]
     originals={l['id']:l for l in original_week}
-    conditions=state.get('assistantConditions',{}).get(result['date'],[])
     revised_classes={r['classId'] for r in conditions
                      if r['type']=='class_hour' and r.get('replaceLessonId')}
     restored_sources={s['id']:s for old in original_week if old.get('classHour') and revised_classes.intersection(old['classIds'])

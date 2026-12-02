@@ -12,6 +12,7 @@ from .ai_service import AssistantError, OpenRouter
 from . import ai_planner
 from .store import Conflict
 from .assistant_history import AssistantHistory, redact
+from .day_conditions import extend_requirements,requirements_for,save_requirements
 from .previews import PreviewStore
 
 router = APIRouter(prefix='/api/assistant')
@@ -203,7 +204,8 @@ def preview(body: dict):
     draft = recalled(_drafts, body.get('draftId'), current['revision'])
     day = draft['date']
     response=draft['draft']
-    return calculate_previews(body,current,day,response['actions'],omissions=confirmed_omissions(body,response),
+    actions=extend_requirements(current['state'],day,response['actions'])
+    return calculate_previews(body,current,day,actions,omissions=confirmed_omissions(body,response),track_requirements=True,
                               threadId=draft.get('threadId'),turnId=draft.get('turnId'))
 
 
@@ -214,11 +216,15 @@ def confirmed_omissions(body,response):
     return omitted
 
 
-def calculate_previews(body,current,day,actions,*,omissions=(),**metadata):
-    server=context()
+def require_substitution_approval(body,state,day,actions):
     from .substitutions import needs_confirmation
-    if needs_confirmation(current['state'],day,actions) and body.get('approveSubstitutions') is not True:
+    if needs_confirmation(state,day,actions) and body.get('approveSubstitutions') is not True:
         raise ValueError('Подтвердите разовую замену преподавателя перед подбором.')
+
+
+def calculate_previews(body,current,day,actions,*,omissions=(),track_requirements=False,**metadata):
+    server=context()
+    require_substitution_approval(body,current['state'],day,actions)
     turn=metadata.get('turnId')
     try:
         results=ai_planner.variants(current['state'],day,actions)
@@ -230,6 +236,7 @@ def calculate_previews(body,current,day,actions,*,omissions=(),**metadata):
     from .commitments import changes as external_changes
     summaries = []
     for i, result in enumerate(results):
+        if track_requirements:result={**result,'requestedActions':actions}
         if omissions:
             result={**result,'unfulfilled':list(dict.fromkeys([*result.get('unfulfilled',[]),*omissions]))}
         applied=result.get('actions',actions)
@@ -253,9 +260,9 @@ def calculate_previews(body,current,day,actions,*,omissions=(),**metadata):
     return {'date':day,'variants':summaries,'revision':current['revision'],'message':message}
 
 
-@router.post('/replay')
-def replay(body:dict):
-    current=snapshot(body)
+def review_saved_request(body,current):
+    from .day_request import ground_reply
+    from .model import absence_periods
     thread=history().get(str(body.get('threadId','')))
     day=context().require_day(thread['date'])
     requests=[]
@@ -268,18 +275,46 @@ def replay(body:dict):
         raise ValueError('Запрос в диалоге не найден.')
     if not response.get('actions'):
         raise ValueError('Условия этого запроса ещё нуждаются в уточнении.')
-    omitted=confirmed_omissions(body,response)
     raw={key:response.get(key) for key in ('date','reply','actions','questions','unsupported')}
+    state=current['state']
+    raw=ground_reply(raw,state,day,requests)
+    if turn.get('status')=='applied' or any(e.get('kind')=='conditions_saved' for e in response.get('events',[])):
+        # A dated absence can be corrected in its register after applying the chat.
+        raw['actions']=[row for row in raw['actions'] if row['type']!='teacher_absence' or
+            set(range(row['first'],row['last']+1))<=absence_periods(state,row['teacherId'],day)]
     draft,_=ai_planner.review_interpretation(raw,current['state'],day,'\n'.join(requests),replay=True)
-    omitted=list(dict.fromkeys([*omitted,*confirmed_omissions(body,draft)]))
-    if not draft['actions']:raise ValueError('В текущем расписании не осталось условий для повторного подбора.')
-    return calculate_previews(body,current,day,draft['actions'],omissions=omitted,threadId=thread['id'],turnId=turn['id'])
+    return day,extend_requirements(state,day,draft['actions']),confirmed_omissions(body,draft),thread['id'],turn['id']
+
+
+@router.post('/replay')
+def replay(body:dict):
+    current=snapshot(body)
+    day,actions,omissions,thread,turn=review_saved_request(body,current)
+    return calculate_previews(body,current,day,actions,omissions=omissions,track_requirements=True,threadId=thread,turnId=turn)
+
+
+@router.post('/save-conditions')
+def save_day_conditions(body:dict):
+    server=context()
+    current=snapshot(body)
+    day,actions,omissions,_,turn=review_saved_request(body,current)
+    require_substitution_approval(body,current['state'],day,actions)
+    if not actions:raise ValueError('Нет условий для сохранения.')
+
+    def change(state):
+        ai_planner.save_absences(state,day,actions)
+        save_requirements(state,day,actions)
+
+    saved=server.store.mutate(current['revision'],'Сохранены условия на '+day,change)
+    history().record_event(turn,'conditions_saved',omitted=omissions)
+    return {**saved,'day':server._day_payload(saved['state'],day)}
 
 
 def placement_preview(body:dict):
     from .model import indexes,lessons_for_day,parse_date,period_allowed,subject_time_allowed
     from .schemas import integer
     from .class_hours import required_room
+    from .day_conditions import reusable
     server=context();current=snapshot(body);state=current['state'];day=server.require_day(body.get('date',''))
     rows={l['id']:l for l in lessons_for_day(state,day)}
     source=rows.get(str(body.get('lessonId','')))
@@ -305,7 +340,7 @@ def placement_preview(body:dict):
     if fixed and (period!=source['period'] or room_ids is not None and
                   (required_room(state,source) and room_ids!=source['roomIds'] or fixed.get('roomId') and room_ids!=source['roomIds'])):
         raise ValueError('Место этого совместного занятия или классного часа задано в его условиях.')
-    actions=list(state.get('assistantConditions',{}).get(day,[]))
+    actions=reusable(state.get('assistantConditions',{}).get(day,[]))
     actions.append({'type':'place_lesson','lessonId':source['id'],'period':period,'roomIds':room_ids,'roomExceptions':room_exceptions})
     swap_id=body.get('swapId')
     if swap_id:
@@ -343,10 +378,10 @@ def substitution_preview(body:dict):
                   for l in selected]
     for lesson,row in zip(selected,replacements):validate(state,lesson,row)
     ids={l['id'] for l in selected}
-    actions=[r for r in state.get('assistantConditions',{}).get(day,[])
+    actions=[r for r in requirements_for(state,day)
              if not (r['type']=='replace_teacher' and r['lessonId'] in ids)]+replacements
     if len(actions)>24:raise ValueError('На день уже задано много условий. Снимите ненужные условия и повторите.')
-    return calculate_previews(body,current,day,actions,reason='Согласованная разовая замена')
+    return calculate_previews(body,current,day,actions,reason='Согласованная разовая замена',track_requirements=True)
 
 
 @router.post('/class-hour-preview')
@@ -355,14 +390,14 @@ def class_hour_preview(body: dict):
     classes=body.get('classIds')
     if not isinstance(classes,list) or not classes or len(classes)>24 or any(not isinstance(c,str) for c in classes) or len(classes)!=len(set(classes)):
         raise ValueError('Выберите классы для классного часа.')
-    actions=[a for a in current['state'].get('assistantConditions',{}).get(day,[])
+    actions=[a for a in requirements_for(current['state'],day)
              if not (a['type']=='class_hour' and a['classId'] in classes)]
     from .schemas import integer
     period=integer(body.get('period',1),'Урок классного часа',minimum=1,maximum=7)
     actions += [{'type':'class_hour','classId':c,'lessonId':None,'period':period} for c in classes]
     raw={'date':day,'reply':'Классный час','questions':[],'unsupported':[],'actions':actions}
     draft,_=ai_planner.validate_interpretation(raw,current['state'],day,'Назначить классный час первым уроком')
-    return calculate_previews(body,current,day,draft['actions'])
+    return calculate_previews(body,current,day,draft['actions'],track_requirements=True)
 
 
 @router.post('/technology-preview')
@@ -373,11 +408,11 @@ def technology_preview(body: dict):
     fields=('teacherId','sameClass','girlsClasses','boysClasses','safetyApproved','classIds')
     permission={'type':'allow_technology',**{key:body.get(key) for key in fields}}
     raw={'date':day,'reply':'Разрешения технологии','questions':[],'unsupported':[],
-         'actions':[a for a in current['state'].get('assistantConditions',{}).get(day,[]) if a['type']!='allow_technology']+[permission]}
+         'actions':[a for a in requirements_for(current['state'],day) if a['type']!='allow_technology']+[permission]}
     confirmation='Разрешаю указанные объединения подгрупп технологии'
     if body.get('safetyApproved') is True:confirmation+='; подтверждаю безопасные условия работы'
     draft,_=ai_planner.validate_interpretation(raw,current['state'],day,confirmation)
-    return calculate_previews(body,current,day,draft['actions'])
+    return calculate_previews(body,current,day,draft['actions'],track_requirements=True)
 
 
 @router.post('/apply')
@@ -408,6 +443,7 @@ def clear_conditions(body: dict):
     current = snapshot(body)
     def change(state):
         state.get('assistantConditions', {}).pop(day, None)
+        state.get('dayRequirements', {}).pop(day, None)
         for lesson in state['days'].get(day, []):
             if lesson.pop('assistantPinned', False):
                 lesson['locked'] = False

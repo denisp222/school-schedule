@@ -25,7 +25,7 @@ def prepare_seed(database):
     with sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True) as connection:
         revision,payload=connection.execute('SELECT revision,payload FROM current_state').fetchone()
     state=json.loads(payload)
-    for field,empty in [('days',{}),('dayBases',{}),('absences',[]),('journal',[]),('assistantConditions',{})]:
+    for field,empty in [('days',{}),('dayBases',{}),('absences',[]),('journal',[]),('assistantConditions',{}),('dayRequirements',{})]:
         state[field]=empty
     return revision,validate_state(state)
 

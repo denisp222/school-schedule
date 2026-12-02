@@ -290,6 +290,7 @@ def _day_payload(state: dict, day: str) -> dict:
     from .commitments import changes as external_changes
     from .rotation import number as cycle_number
     from .day_preferences import gap_details
+    from .day_conditions import requirements_for
     external=matching(state,day,include_cancelled=True)
     return {
         "date": day,
@@ -299,6 +300,7 @@ def _day_payload(state: dict, day: str) -> dict:
         "changes": changes,
         "issues": problems,
         "absences": absences,
+        "requirements": requirements_for(state,day),
         "groupTimes":group_times,
         "classGapDetails":gap_details(state,lessons),
         "notices":state.get('dayNotices',{}).get(day,[]),
@@ -320,6 +322,30 @@ def _day_payload(state: dict, day: str) -> dict:
 def get_day(day: str):
     day = require_day(day)
     return _day_payload(project_store().read()["state"], day)
+
+
+@app.post('/api/day/{day}/requirements')
+def update_day_requirements(day: str, body: dict):
+    from .ai_planner import validate_interpretation
+    from .day_conditions import requirements_for,save_requirements
+    from .search_policy import canonical_actions
+
+    day=require_day(day)
+    rows=body.get('requirements')
+    if not isinstance(rows,list) or len(rows)>24 or any(not isinstance(row,dict) for row in rows):
+        raise ValueError('Укажите до 24 условий на день.')
+
+    def change(state):
+        known=canonical_actions(requirements_for(state,day))
+        editable={'pin_lesson','consecutive_lessons','class_day'}
+        if any(not isinstance(row.get('type'),str) or (row['type'] not in editable and row not in known) for row in rows):
+            raise ValueError('Это условие можно добавить только через соответствующий раздел или помощника.')
+        draft,_=validate_interpretation({'date':day,'reply':'','questions':[],'unsupported':[],'actions':rows},
+                                        state,day,replay=True,manual_pins=True)
+        save_requirements(state,day,draft['actions'])
+
+    saved=project_store().mutate(require_revision(body),'Условия подбора на '+day,change)
+    return {**saved,'day':_day_payload(saved['state'],day)}
 
 
 @app.get("/api/week/{day}")
@@ -401,17 +427,15 @@ def _variant_rank(summary: dict) -> tuple:
 def _repair_variants(state: dict, day: str, allow_other: bool, reason: str,
                      teacher_ids: list[str], revision=None) -> dict:
     from .ai_planner import variants as conditioned_variants
-    work=deepcopy(state)
-    if set(teacher_ids)-{t['id'] for t in work['teachers']}:raise ValueError('Выбранный учитель больше не найден. Обновите справочники.')
-    for tid in sorted(set(teacher_ids)):
-        work['absences'].append({'id':'preview-'+tid,'teacherId':tid,'start':day,'end':day,'first':1,'last':8})
-    conditions=deepcopy(state.get('assistantConditions',{}).get(day,[]))
+    from .day_conditions import requirements_for
+    if set(teacher_ids)-{t['id'] for t in state['teachers']}:raise ValueError('Выбранный учитель больше не найден. Обновите справочники.')
+    conditions=requirements_for(state,day)
     conditions += [{'type':'teacher_absence','teacherId':tid,'first':1,'last':8} for tid in sorted(set(teacher_ids))]
-    results=conditioned_variants(work,day,conditions)
+    results=conditioned_variants(state,day,conditions)
     summaries=[]
     for index,result in enumerate(results):
         token=uuid.uuid4().hex
-        repair_previews[token]={'revision':revision,'result':deepcopy(result),'date':day}
+        repair_previews[token]={'revision':revision,'result':{**result,'requestedActions':conditions},'date':day}
         summaries.append({**_repair_summary(result),'id':index,'previewId':token})
     if not summaries:
         return {'status':'infeasible','variants':[],'revision':revision,'warnings':['Проверьте расписание и ограничения на выбранный день.']}
@@ -458,7 +482,7 @@ def repair_apply(body: dict):
                                 teacher_ids=teacher_ids, variant=variant)
         if result["status"] not in ("ok", "unchanged"):
             raise ValueError(result.get("message") or "Не удалось подобрать вариант.")
-        if result.get('actions'):
+        if 'actions' in result:
             from .ai_planner import commit
             return commit(state,day,result['actions'],result,reason=reason,save_version=True)
         conditions=state.get('assistantConditions',{}).get(day)
@@ -650,7 +674,7 @@ def delete_entity(kind: str, body: dict):
 
 
 def _guard_change(state: dict, before: list[dict], after: list[dict], day: str, scope="day") -> None:
-    conditions=state.get('assistantConditions',{}).get(day) if scope=='day' else None
+    conditions=[row for row in state.get('assistantConditions',{}).get(day,[]) if row['type']!='teacher_absence'] if scope=='day' else []
     if conditions:
         from .ai_planner import condition_problems
         errors=condition_problems(state,day,conditions,{'date':day,'after':after})
@@ -847,12 +871,12 @@ def edit_lesson(body: dict):
             source = None
         old = next((l for l in before if l["id"] == raw["id"]), None)
         if scope=='day' and old and body.get('remove'):
-            conditions=state.get('assistantConditions',{}).get(day)
-            if conditions:state['assistantConditions'][day]=[r for r in conditions
-                if not (r['type']=='replace_teacher' and r['lessonId']==old['id'])]
-        if scope=='day' and old and old.get('classHour') and body.get('remove'):
-            state.get('assistantConditions',{})[day]=[r for r in state.get('assistantConditions',{}).get(day,[])
-                if not (r['type']=='class_hour' and r['classId'] in old['classIds'])]
+            for field in ('assistantConditions','dayRequirements'):
+                conditions=state.get(field,{})
+                if day in conditions:
+                    conditions[day]=[r for r in conditions[day] if not (
+                        r['type']=='replace_teacher' and r['lessonId']==old['id'] or
+                        r['type']=='class_hour' and old.get('classHour') and r['classId'] in old['classIds'])]
         if not body.get('remove') and state['plan']:
             matching = [p for p in state['plan'] if set(p['classIds']) == set(raw.get('classIds',[])) and p['subjectId'] == raw.get('subjectId') and set(p['teacherIds']) == set(raw.get('teacherIds',[]))]
             if not old and not matching:
@@ -913,9 +937,13 @@ def convert_class_hour(body: dict):
             if 'roomIds' in body and not event['classHour'].get('roomId'):event['roomIds']=deepcopy(body['roomIds'])
             after=[l for l in before if l['id']!=lesson_id]+[event]
         else:after=restore(state,day,lesson_id)
-        conditions=[r for r in state.get('assistantConditions',{}).get(day,[]) if not (r['type']=='class_hour' and r['classId'] in old['classIds'])]
-        if enabled:conditions.append({'type':'class_hour','classId':cid,'lessonId':lesson_id})
-        state.setdefault('assistantConditions',{})[day]=conditions
+        applied=state.setdefault('assistantConditions',{})
+        pending=state.get('dayRequirements',{})
+        for condition_set in (applied,pending):
+            if condition_set is pending and day not in pending:continue
+            conditions=[r for r in condition_set.get(day,[]) if not (r['type']=='class_hour' and r['classId'] in old['classIds'])]
+            if enabled:conditions.append({'type':'class_hour','classId':cid,'lessonId':lesson_id,'period':event['period']})
+            condition_set[day]=conditions
         _guard_change(state,before,after,day,'day')
         _commit_day(state,day,before,after,'Назначен классный час' if enabled else 'Восстановлен урок вместо классного часа')
     saved=project_store().mutate(revision,'Классный час: '+day,change)
@@ -1019,6 +1047,8 @@ def swap_lessons(body: dict):
 
 @app.post("/api/day/reset")
 def reset_day(body: dict):
+    from .day_conditions import requirements_for,save_requirements
+
     revision = require_revision(body)
     day = require_day(body.get("date", ""))
 
@@ -1035,6 +1065,7 @@ def reset_day(body: dict):
                 break
         baselines = {key: base_for_day(state, key) for key in connected}
         for key, baseline in baselines.items():
+            saved_conditions=requirements_for(state,key)
             state.get('assistantConditions',{}).pop(key,None)
             from .annual_workspace import effective_week
             annual = [l for l in effective_week(state,key) if l['day'] == parse_date(key).weekday()]
@@ -1044,6 +1075,18 @@ def reset_day(body: dict):
             else:
                 state['days'][key] = deepcopy(baseline)
                 state['dayBases'][key] = deepcopy(baseline)
+            # Keep conditions for the date only when they still refer to the restored day.
+            if saved_conditions:
+                from .ai_planner import review_interpretation,AssistantError
+                save_requirements(state,key,saved_conditions)
+                try:
+                    draft,_=review_interpretation({'date':key,'reply':'','questions':[],'unsupported':[],
+                        'actions':saved_conditions},state,key,replay=True,request_text='')
+                    save_requirements(state,key,draft['actions'])
+                except AssistantError:
+                    state.get('dayRequirements',{}).pop(key,None)
+            else:
+                state.get('dayRequirements',{}).pop(key,None)
         for row in state['journal']:
             if row.get('date') in connected:
                 row['active'] = False

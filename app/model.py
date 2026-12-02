@@ -543,48 +543,52 @@ def validate_state(raw: dict, *, check_collisions: bool = True) -> dict:
     if not 1 <= len(bells) <= 12:
         raise StateError("Укажите от 1 до 12 звонков.")
 
-    conditions=state.get('assistantConditions',{})
-    if not isinstance(conditions,dict) or len(conditions)>1000:
-        raise StateError('Не удалось прочитать условия помощника по дням.')
-    if conditions:
-        from pydantic import TypeAdapter,ValidationError
-        from .ai_planner import Action
-        adapter=TypeAdapter(list[Action])
-        for day,rows in conditions.items():
-            try:
-                if parse_date(day).weekday()>4 or not isinstance(rows,list) or len(rows)>24:raise ValueError()
-                base_rows=base_for_day(state,day)
-                day_rows=state['days'].get(day,[])
-                lesson_ids={l['id'] for l in base_rows+day_rows}
-                lesson_ids.update(s['id'] for l in day_rows for key in ('classHour','joint')
-                                  for s in l.get(key,{}).get('sources',[]))
-                typed=adapter.validate_python(rows)
-                for item in typed:
-                    if hasattr(item,'first') and item.first>item.last:raise ValueError()
-                    for field,kind in [('teacherId','teachers'),('classId','classes'),('roomId','rooms')]:
-                        if hasattr(item,field) and getattr(item,field) is not None and getattr(item,field) not in ids[kind]:raise ValueError()
-                    if hasattr(item,'lessonId') and item.lessonId is not None and item.lessonId not in lesson_ids:raise ValueError()
-                    if item.type=='replace_teacher':
-                        from .substitutions import validate as validate_substitution
-                        lesson=next((l for l in day_rows+base_rows if l['id']==item.lessonId),None)
-                        validate_substitution(state,lesson,item.model_dump())
-                    if hasattr(item,'replaceLessonId') and item.replaceLessonId is not None and item.replaceLessonId not in lesson_ids:raise ValueError()
-                    if item.type in ('class_day','group_day') and item.first>7:
-                        permit_ids={r['lessonId'] for r in rows if r.get('type')=='allow_eighth'}
-                        candidates=[l for l in base_rows+day_rows if item.classId in l['classIds']]
-                        if not any(l['id'] in permit_ids or l.get('eighthOn')==day or is_eighth_exception(state,l) and parse_date(day).weekday()==eighth_exception(state)['day'] for l in candidates):raise ValueError()
-                    if item.type=='join_lessons' and any(i not in lesson_ids for i in item.lessonIds):raise ValueError()
-                    if item.type in ('allow_technology','teacher_lesson_window') and (len(item.classIds)!=len(set(item.classIds)) or any(c not in ids['classes'] for c in item.classIds)):
-                        raise ValueError()
-                    if item.type=='cancel_individual' and not any(r['id']==item.learnerId for r in state.get('individualLearners',[])):
-                        raise ValueError()
-                    if item.type=='join_technology':
-                        from .technology import resolve_source
-                        refs=[r.model_dump() for r in item.sources]
-                        if len({(r['lessonId'],r['groupIndex']) for r in refs})!=2:raise ValueError()
-                        for ref in refs:resolve_source(state,day,ref)
-            except (ValueError,TypeError,ValidationError):
-                raise StateError('В условиях помощника есть неизвестный класс, учитель, урок или некорректная дата. Снимите условия дня или загрузите исправную копию.') from None
+    for condition_field in ('assistantConditions','dayRequirements'):
+        conditions=state.get(condition_field,{})
+        if not isinstance(conditions,dict) or len(conditions)>1000:
+            raise StateError('Не удалось прочитать условия помощника по дням.')
+        if conditions:
+            from pydantic import TypeAdapter,ValidationError
+            from .ai_planner import Action
+            adapter=TypeAdapter(list[Action])
+            for day,rows in conditions.items():
+                try:
+                    if parse_date(day).weekday()>4 or not isinstance(rows,list) or len(rows)>24:raise ValueError()
+                    base_rows=base_for_day(state,day)
+                    day_rows=state['days'].get(day,[])
+                    lesson_ids={l['id'] for l in base_rows+day_rows}
+                    lesson_ids.update(s['id'] for l in day_rows for key in ('classHour','joint')
+                                      for s in l.get(key,{}).get('sources',[]))
+                    typed=adapter.validate_python(rows)
+                    for item in typed:
+                        if condition_field=='dayRequirements' and item.type in ('teacher_absence','allow_class_gaps','place_lesson'):
+                            raise ValueError()
+                        if hasattr(item,'first') and item.first>item.last:raise ValueError()
+                        for field,kind in [('teacherId','teachers'),('classId','classes'),('roomId','rooms')]:
+                            if hasattr(item,field) and getattr(item,field) is not None and getattr(item,field) not in ids[kind]:raise ValueError()
+                        if hasattr(item,'lessonId') and item.lessonId is not None and item.lessonId not in lesson_ids:raise ValueError()
+                        if item.type=='replace_teacher':
+                            from .substitutions import validate as validate_substitution
+                            lesson=next((l for l in day_rows+base_rows if l['id']==item.lessonId),None)
+                            validate_substitution(state,lesson,item.model_dump())
+                        if hasattr(item,'replaceLessonId') and item.replaceLessonId is not None and item.replaceLessonId not in lesson_ids:raise ValueError()
+                        if item.type in ('class_day','group_day') and item.first>7:
+                            permit_ids={r['lessonId'] for r in rows if r.get('type')=='allow_eighth'}
+                            candidates=[l for l in base_rows+day_rows if item.classId in l['classIds']]
+                            if not any(l['id'] in permit_ids or l.get('eighthOn')==day or is_eighth_exception(state,l) and parse_date(day).weekday()==eighth_exception(state)['day'] for l in candidates):raise ValueError()
+                        if item.type in ('join_lessons','consecutive_lessons') and (any(i not in lesson_ids for i in item.lessonIds)
+                                or len(item.lessonIds)!=len(set(item.lessonIds))):raise ValueError()
+                        if item.type in ('allow_technology','teacher_lesson_window') and (len(item.classIds)!=len(set(item.classIds)) or any(c not in ids['classes'] for c in item.classIds)):
+                            raise ValueError()
+                        if item.type=='cancel_individual' and not any(r['id']==item.learnerId for r in state.get('individualLearners',[])):
+                            raise ValueError()
+                        if item.type=='join_technology':
+                            from .technology import resolve_source
+                            refs=[r.model_dump() for r in item.sources]
+                            if len({(r['lessonId'],r['groupIndex']) for r in refs})!=2:raise ValueError()
+                            for ref in refs:resolve_source(state,day,ref)
+                except (ValueError,TypeError,ValidationError):
+                    raise StateError('В условиях помощника есть неизвестный класс, учитель, урок или некорректная дата. Снимите условия дня или загрузите исправную копию.') from None
 
     lists = [state["baseLessons"], *state["days"].values(), *state["dayBases"].values()]
     for lessons in lists:

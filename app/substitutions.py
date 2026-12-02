@@ -20,7 +20,8 @@ def permissions(actions):
 
 
 def needs_confirmation(state, day, actions):
-    existing=permissions(state.get('assistantConditions',{}).get(day,[]))
+    from .day_conditions import requirements_for
+    existing=permissions([*state.get('assistantConditions',{}).get(day,[]),*requirements_for(state,day)])
     return any(existing.get(ident)!=row for ident,row in permissions(actions).items())
 
 

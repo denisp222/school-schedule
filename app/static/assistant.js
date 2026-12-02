@@ -55,7 +55,7 @@ function assistantSelected() {
   return S.ai.preview?.variants?.find(v => v.id === S.ai.selected);
 }
 
-function assistantConditionLabel(row) {
+function assistantConditionLabel(row, date = S.ai.date) {
   if(row.type==='class_hour')return `${nameOf('classes',row.classId)}: Кл/ч ${row.period||1}-м уроком у классного руководителя`;
   if(row.type==='allow_class_gaps')return 'Резервный вариант: окна у учеников показаны для проверки';
   if(row.type==='join_technology')return `Совместная технология, ${row.period}-й урок: ${nameOf('teachers',row.teacherId)}`;
@@ -69,7 +69,14 @@ function assistantConditionLabel(row) {
   if (row.type === 'teacher_lesson_window') return `${nameOf('teachers',row.teacherId)}: ${row.classIds.map(id=>nameOf('classes',id)).join(', ')} на уроках ${row.first}–${row.last}${row.cancelOtherClasses?', остальные обычные уроки отменить':''}`;
   if (row.type === 'class_day') return `${nameOf('classes', row.classId)}: начало ${row.first}-м уроком, окончание не позже ${row.last}-го`;
   if (row.type === 'room_unavailable') return `Кабинет ${nameOf('rooms', row.roomId)} недоступен, уроки ${row.first}–${row.last}`;
-  const lesson = [...lessonsFor(S.ai.date), ...S.data.baseLessons, ...(S.data.dayBases[S.ai.date] || [])].find(l => l.id === row.lessonId);
+  const lessons = [...lessonsFor(date), ...baseFor(date)];
+  if (row.type === 'consecutive_lessons') {
+    const sequence = row.lessonIds.map(id => lessons.find(lesson => lesson.id === id)).filter(Boolean);
+    if (!sequence.length) return 'Занятия подряд';
+    const { classIds, teacherIds } = sequence[0];
+    return `${namesOf('classes', classIds)} · ${namesOf('teachers', teacherIds)} · ${sequence.map(lesson => subjectShort(lesson.subjectId)).join(' и ')} подряд`;
+  }
+  const lesson = lessons.find(l => l.id === row.lessonId);
   return `${lesson ? describe(lesson) : 'Занятие'}: ${row.type === 'pin_lesson' ? `закрепить ${row.period}-м уроком` : 'отменить'}`;
 }
 
@@ -86,7 +93,8 @@ function renderAssistant() {
   const ready = a.status.configured;
   const response = a.response;
   const needsReview = response?.questions?.length || response?.unsupported?.length;
-  const currentConditions = S.data.assistantConditions?.[a.date] || [];
+  const currentConditions = (S.data.dayRequirements?.[a.date] ?? S.data.assistantConditions?.[a.date] ?? [])
+    .filter(row => !['teacher_absence','allow_class_gaps','place_lesson'].includes(row.type));
   return `<div class="page assistant-page">
     ${pageHead('', 'AI-помощник', 'Помощь по программе, данные школы и изменения расписания.', button('Настройки', 'assistant-settings', 'ghost', 'settings'))}
     <div class="assistant-tools">${button(S.chatHidden?'Показать диалоги':'Скрыть диалоги','chat-toggle','ghost')}</div><div class="assistant-layout ${S.chatHidden?'history-hidden':''}" style="--chat-width:${chatWidth()}px">${assistantHistoryList()}<div class="chat-divider" role="separator" aria-label="Изменить ширину диалогов" aria-orientation="vertical" tabindex="0" aria-valuemin="200" aria-valuemax="440" aria-valuenow="${chatWidth()}"></div><div class="assistant-workspace">
@@ -103,14 +111,20 @@ function renderAssistant() {
         ${response.labels.length ? `<details ${response.labels.length<6?'open':''}><summary>Условия: ${response.labels.length}</summary><ul>${response.labels.map(s => `<li>${esc(s)}</li>`).join('')}</ul></details>` : ''}
         ${!a.preview?.variants?.length && a.replay ? `
           ${needsReview?'<p class="assistant-note">Подбор учтёт условия из списка. Пункты выше останутся на проверку.</p>':''}
-          ${button(needsReview?'Подобрать по подтверждённым условиям':'Условия верны, подобрать варианты',
-                  needsReview?'assistant-replay':'assistant-preview','primary','',a.pending?'disabled':'')}` : ''}
+          <div class="assistant-actions">
+            ${button(needsReview?'Подобрать по подтверждённым условиям':'Условия верны, подобрать варианты',
+                    needsReview?'assistant-replay':'assistant-preview','primary','',a.pending?'disabled':'')}
+            ${button('Сохранить условия дня','assistant-save-conditions','ghost','',a.pending?'disabled':'')}
+          </div>` : ''}
       </section>` : ''}
       ${assistantPreview()}
       ${a.replay && (!response || response.program?.insight && !a.preview?.variants?.length) ? `<section class="assistant-understood">
         <h2>Условия из диалога</h2>
         ${a.replay.labels?.length ? `<details><summary>Посмотреть условия</summary><ul>${a.replay.labels.map(label=>`<li>${esc(label)}</li>`).join('')}</ul></details>` : ''}
-        <button class="btn primary" type="button" data-action="assistant-replay" ${a.pending?'disabled':''}>Повторить подбор</button>
+        <div class="assistant-actions">
+          ${button('Повторить подбор','assistant-replay','primary','',a.pending?'disabled':'')}
+          ${button('Сохранить условия дня','assistant-save-conditions','ghost','',a.pending?'disabled':'')}
+        </div>
       </section>` : ''}
       <form id="assistant-request-form" class="assistant-composer">
         <label class="field"><span class="sr-only">${a.messages.length ? 'Уточнение или исправление условий' : 'Ваше сообщение'}</span>
@@ -123,7 +137,7 @@ function renderAssistant() {
       ${a.error ? `<div role="alert">${notice(a.error, 'error')}</div>` : ''}
       <details class="assistant-capabilities"><summary>Что помощник умеет сейчас</summary>
         <p>Помощь по программе, поиск нужного раздела, просмотр нагрузки, сравнение вариантов и объяснение изменений, окон и отмен. Доступность учителя, классное руководство, кабинет, норма часов и сокращения предметов меняются после вашего подтверждения. Справка и просмотр нагрузки работают без платного запроса.</p>
-        <p>Отсутствие учителя, уроки учителя только у выбранных классов и в заданное время, отмена всех индивидуальных занятий ученика на дату, время занятий класса, закрепление и отмена урока, закрытие кабинета.</p>
+        <p>Отсутствие учителя, уроки учителя только у выбранных классов и в заданное время, отмена всех индивидуальных занятий ученика на дату, время занятий класса, уроки подряд, закрепление и отмена урока, закрытие кабинета.</p>
         <p>«Разговоры о важном» обычно идут первым уроком понедельника. На выбранную дату можно указать другой урок и объединить несколько классов в одном кабинете. Спаренные уроки идут подряд у каждой подгруппы.</p>
         <p>Совместный урок двух классов у одного из их преподавателей. Для технологии можно отдельно согласовать объединение подгрупп и время их прихода. У каждой подгруппы занятия идут без окон; окна учителей допускаются. Восьмой урок только по явному разрешению на выбранную дату.</p>
         <p>Микрофон рядом с отправкой записывает голос. Речь распознаётся на компьютере, затем выбранный AI-сервис оформляет текст. Перед отправкой сообщения его можно проверить и исправить.</p>
@@ -344,6 +358,15 @@ document.addEventListener('click', async e => {
   const a = S.ai;
   const action = node.dataset.action;
   if(a.pending && ['assistant-open-thread','assistant-new','assistant-delete-thread'].includes(action))return;
+  if(action==='assistant-from-day') {
+    if(a.pending) { toast('Дождитесь окончания обработки просьбы.'); return; }
+    if(a.date!==S.date) {
+      assistantReset();
+      a.date=S.date;
+    }
+    await setPage('assistant');
+    return;
+  }
   if(action==='assistant-delete-thread') {
     if(!await askConfirm({title:'Удалить диалог?',text:'Переписка будет удалена. Уже сохранённое расписание останется без изменений.',yes:'Удалить диалог'}))return;
     try {await api('/assistant/conversations/'+encodeURIComponent(node.dataset.id)+'/delete',{});if(a.threadId===node.dataset.id)assistantReset();a.history=null;render();toast('Диалог удалён.');}catch(error){toast(error.message,'error');}return;
@@ -389,9 +412,9 @@ document.addEventListener('click', async e => {
     a.status = await api('/assistant/settings', {removeKey: true, model: a.status.model});
     a.connectionMessage = 'Ключ удалён с этого компьютера.';
   }, true);
-  if (action === 'assistant-preview' || action === 'assistant-replay') {
+  if (['assistant-preview','assistant-replay','assistant-save-conditions'].includes(action)) {
     const replacements=(a.replay?.actions || []).filter(row=>row.type==='replace_teacher');
-    const active=S.data.assistantConditions?.[a.date] || [];
+    const active=[...(S.data.dayRequirements?.[a.date] || []), ...(S.data.assistantConditions?.[a.date] || [])];
     const needsApproval=replacements.some(row=>!active.some(r=>r.type===row.type && r.lessonId===row.lessonId &&
       r.originalTeacherId===row.originalTeacherId && r.teacherId===row.teacherId));
     if(needsApproval) {
@@ -399,12 +422,21 @@ document.addEventListener('click', async e => {
       if(!await askConfirm({title:'Разрешить разовую замену?',text:`${pairs.join(', ')}. Уроков: ${replacements.length}. Дата: ${fmtDate(a.date)}.`,
         yes:'Разрешить замену'}))return;
     }
-    return assistantWork('Подбираем расписание…', async () => {
-    a.preview = await withScheduleCalculation('Подбираем расписание', () =>
-      api('/assistant/replay',{revision:S.revision,threadId:a.threadId,turnId:a.replay.id,
-        confirmedOnly:action==='assistant-replay',approveSubstitutions:needsApproval}));
-    a.selected = a.preview.variants[0]?.id ?? 0;
-    if(a.preview.variants.length)await showSchedulePreview('assistant',a.preview.date,a.preview.variants,a.selected,a.preview.revision);
+    const saving=action==='assistant-save-conditions';
+    const data={revision:S.revision,threadId:a.threadId,turnId:a.replay.id,
+      confirmedOnly:action!=='assistant-preview',approveSubstitutions:needsApproval};
+    return assistantWork(saving?'Сохраняем условия…':'Подбираем расписание…', async () => {
+      if(saving) {
+        const result=await api('/assistant/save-conditions',data);
+        S.data=result.state; S.revision=result.revision;
+        if(S.date===result.day.date) S.day=result.day;
+        a.preview=null;
+        toast('Условия дня сохранены.');
+        return;
+      }
+      a.preview = await withScheduleCalculation('Подбираем расписание', () => api('/assistant/replay',data));
+      a.selected = a.preview.variants[0]?.id ?? 0;
+      if(a.preview.variants.length)await showSchedulePreview('assistant',a.preview.date,a.preview.variants,a.selected,a.preview.revision);
     });
   }
   if (action === 'assistant-apply') return assistantWork('Сохраняем выбранный вариант…', async () => {
@@ -419,7 +451,9 @@ document.addEventListener('click', async e => {
     if (!await askConfirm({title: 'Снять условия дня?', text: 'Расставленные уроки останутся на местах. Ограничения по времени, кабинетам и закрепления помощника будут сняты. Отсутствия удаляются отдельно в разделе «Отсутствия».', yes: 'Снять условия'})) return;
     return assistantWork('Снимаем условия…', async () => {
       const result = await api('/assistant/clear-conditions', {revision: S.revision, date: a.date});
-      S.data = result.state; S.revision = result.revision; assistantReset();
+      S.data = result.state; S.revision = result.revision;
+      if(S.date===a.date)S.day=await api('/day/'+a.date);
+      assistantReset();
     });
   }
 });

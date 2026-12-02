@@ -644,7 +644,7 @@ function renderDay() {
     return true;
   });
   const actions = S.preview?'':`
-    <button type="button" class="btn" data-action="nav" data-page="assistant">${icon('spark')}Описать изменения</button>
+    <button type="button" class="btn" data-action="assistant-from-day">${icon('spark')}Описать изменения</button>
     <button type="button" class="btn" data-action="absence">${icon('plus')}Отметить отсутствие</button>
     <button type="button" class="btn primary" data-action="repair">${icon('spark')}Подобрать замены</button>
     <button type="button" class="btn ghost" data-action="export">${icon('download')}Выгрузить отчёт</button>`;
@@ -684,6 +684,7 @@ function renderDay() {
         </div>
         <div class="toolbar-right">
           ${changedActions}
+          ${S.preview?'':button(dayRequirementsLabel(),'day-requirements','small ghost','settings')}
           ${S.preview?'':button('Варианты дня','day-versions','small ghost','history')}
           ${day.externalChanges?.length?`<button class="text-btn" data-action="external-changes">Дополнительные изменения (${day.externalChanges.length})</button>`:''}
           ${S.preview?'':'<button type="button" class="btn small ghost" data-action="show-load">Распределение часов</button>'}
@@ -855,16 +856,172 @@ function openIssues() {
    repair
    -------------------------------------------------------------------------- */
 
+function dayRequirementsLabel() {
+  const count = S.day?.requirements?.length || 0;
+  return count ? `Условия дня (${count})` : 'Условия дня';
+}
+
+function openDayRequirements(fromRepair) {
+  const { date, day } = S;
+  const rows = [...(day.requirements || [])];
+  const classes = S.data.classes.filter(row => !row.archived);
+  const currentIds = new Set(day.lessons.map(row => row.id));
+  const lessons = [...day.lessons, ...day.base.filter(row => !currentIds.has(row.id))];
+  const option = (value, label) => `<option value="${esc(value)}">${esc(label)}</option>`;
+  const emptyOption = option('', 'Выберите урок');
+  const periods = Array.from({ length: 7 }, (_, index) => option(index + 1, index + 1)).join('');
+
+  openModal({
+    title: 'Условия дня',
+    sub: fmtDate(date),
+    body: `<div class="day-requirements form-grid">
+      <p class="quiet">Сохранённые условия учитываются при подборе на эту дату.</p>
+      <div id="day-requirement-list"></div>
+      <div class="form-grid two">
+        <label class="field"><span>Условие</span><select id="day-requirement-kind" class="input">
+          ${option('pin_lesson', 'Закрепить урок')}
+          ${option('consecutive_lessons', 'Два урока подряд')}
+          ${option('class_day', 'Время занятий класса')}
+        </select></label>
+        <label class="field"><span>Класс</span><select id="day-requirement-class" class="input">
+          ${classes.map(row => option(row.id, row.name)).join('')}
+        </select></label>
+      </div>
+      <div id="day-requirement-fields" class="form-grid two"></div>
+      <div><button id="add-day-requirement" type="button" class="btn ghost">${icon('plus')}Добавить условие</button></div>
+      <div class="form-error" id="day-requirement-error" role="alert" hidden></div>
+    </div>`,
+    foot: `${button('Закрыть', 'close-modal', 'ghost')}
+      <button id="save-day-requirements" type="button" class="btn primary">Сохранить</button>`
+  });
+
+  const editor = $('.day-requirements');
+  const list = $('#day-requirement-list');
+  const fields = $('#day-requirement-fields');
+  const kindInput = $('#day-requirement-kind');
+  const classInput = $('#day-requirement-class');
+  const error = $('#day-requirement-error');
+  const saveButton = $('#save-day-requirements');
+  const addButton = $('#add-day-requirement');
+
+  function showError(text = '') {
+    error.textContent = text;
+    error.hidden = !text;
+  }
+
+  function drawList() {
+    list.innerHTML = rows.length ? `<ul class="day-requirement-list">${rows.map((row, index) => {
+      const label = assistantConditionLabel(row, date);
+      return `<li><span>${esc(label)}</span><button type="button" class="btn small ghost" data-remove-requirement="${index}" aria-label="${esc('Удалить условие. ' + label)}">${icon('trash')}</button></li>`;
+    }).join('')}</ul>` : '';
+  }
+
+  function lessonOptions(except = null) {
+    return emptyOption + lessons.filter(row => row.classIds.includes(classInput.value) && (
+      kindInput.value !== 'consecutive_lessons' || (
+        row.teacherIds.length === 1 && row.classIds.length === 1 &&
+        (!except || (row.id !== except.id && row.teacherIds[0] === except.teacherIds[0]))
+      )
+    )).sort((a, b) => a.period - b.period).map(row => option(row.id, `${row.period}-й · ${subjectShort(row.subjectId)} · ${namesOf('teachers', row.teacherIds)}${currentIds.has(row.id) ? '' : ' (отменён)'}`)).join('');
+  }
+
+  function drawFields() {
+    const kind = kindInput.value;
+    if (kind === 'class_day') {
+      fields.innerHTML = `<label class="field"><span>Первый урок</span><select id="day-requirement-first" class="input">${periods}</select></label>
+        <label class="field"><span>Закончить не позже</span><select id="day-requirement-last" class="input">${periods}</select></label>`;
+      $('#day-requirement-last').value = '7';
+    } else {
+      fields.innerHTML = `<label class="field"><span>Занятие</span><select id="day-requirement-lesson" class="input">${lessonOptions()}</select></label>` +
+        (kind === 'pin_lesson'
+          ? `<label class="field"><span>Номер урока</span><select id="day-requirement-period" class="input">${periods}</select></label>`
+          : `<label class="field"><span>Второе занятие того же учителя</span><select id="day-requirement-partner" class="input" disabled>${emptyOption}</select></label>`);
+    }
+    addButton.disabled = !classInput.value || (kind !== 'class_day' && !$('#day-requirement-lesson').value);
+  }
+
+  drawList();
+  drawFields();
+  editor.addEventListener('change', event => {
+    showError();
+    if (event.target === kindInput || event.target === classInput) drawFields();
+    if (event.target.id === 'day-requirement-lesson') {
+      const selected = lessons.find(row => row.id === event.target.value);
+      const partner = $('#day-requirement-partner');
+      if (partner) {
+        partner.innerHTML = selected ? lessonOptions(selected) : emptyOption;
+        partner.disabled = !selected;
+      }
+      addButton.disabled = !selected;
+    }
+  });
+  editor.addEventListener('click', event => {
+    const remove = event.target.closest('[data-remove-requirement]');
+    if (remove) {
+      rows.splice(Number(remove.dataset.removeRequirement), 1);
+      drawList();
+      showError();
+    }
+  });
+  addButton.addEventListener('click', () => {
+    const type = kindInput.value;
+    const lessonId = $('#day-requirement-lesson')?.value;
+    let row;
+    if (type === 'class_day') {
+      const first = Number($('#day-requirement-first').value);
+      const last = Number($('#day-requirement-last').value);
+      if (last < first) return showError('Последний урок должен быть не раньше первого.');
+      row = { type, classId: classInput.value, first, last };
+    } else if (type === 'consecutive_lessons') {
+      const partner = $('#day-requirement-partner').value;
+      if (!partner) return showError('Выберите второе занятие.');
+      row = { type, lessonIds: [lessonId, partner].sort() };
+    } else {
+      row = { type, lessonId, period: Number($('#day-requirement-period').value) };
+    }
+    const index = rows.findIndex(item => item.type === type && (
+      type === 'class_day' ? item.classId === row.classId :
+      type === 'pin_lesson' ? item.lessonId === row.lessonId :
+      [...item.lessonIds].sort().join() === row.lessonIds.join()
+    ));
+    if (index < 0 && rows.length === 24) return showError('Можно сохранить до 24 условий на день.');
+    if (index < 0) rows.push(row);
+    else rows[index] = row;
+    drawList();
+    showError();
+  });
+  saveButton.addEventListener('click', async () => {
+    showError();
+    saveButton.disabled = true;
+    try {
+      const result = await api(`/day/${date}/requirements`, { revision: S.revision, requirements: rows });
+      S.data = result.state; S.revision = result.revision;
+      if (S.date === date) S.day = result.day;
+      render();
+      if (saveButton.isConnected && $('#modal').open) {
+        if (fromRepair) openRepair();
+        else closeModal();
+      }
+      toast('Условия дня сохранены.');
+    } catch (error) {
+      if (saveButton.isConnected) showError(error.message);
+      else toast(error.message, 'error');
+    } finally {
+      saveButton.disabled = false;
+    }
+  });
+}
+
 function openRepair() {
   const absences = S.day.absences || [];
+  const requirements = S.day.requirements || [];
   const nameList = absences.map((item) => item.name).join(', ');
-  const body = `
-    ${absences.length
-      ? `<div class="notice info">${icon('absent')}<div class="grow"><strong>Отсутствуют:</strong> ${esc(nameList)}. Программа сохранит уроки с их учителями, поменяет местами занятия и, если урок провести некем, отменит его.</div></div>`
-      : `<div class="notice warn">${icon('alert')}<div class="grow">На этот день нет отмеченных отсутствий. Сначала отметьте учителя, который заболел.</div></div>`}
-    <div class="form-grid" style="margin-top:16px">
-      <label class="field"><span>Причина</span><input class="input" id="repair-reason" value="${esc(absences.length ? `Болезнь: ${nameList}` : 'Изменение расписания')}"></label>
-      <div class="notice">${icon('info')}<div class="grow">Перестановки выполняются только сегодня, каждый урок сохраняет своего учителя. Если провести его сегодня невозможно, урок отменяется.</div></div>
+  const body = `<div class="form-grid">
+      ${absences.length ? notice('Отсутствуют ' + nameList + '.', 'info') : ''}
+      ${requirements.length ? `<details><summary>${dayRequirementsLabel()}</summary><ul>${requirements.map(row => `<li>${esc(assistantConditionLabel(row, S.date))}</li>`).join('')}</ul></details>` : ''}
+      ${!absences.length && !requirements.length ? notice('Отметьте отсутствие или добавьте условия, если хотите изменить расписание.') : ''}
+      <div>${button(requirements.length ? 'Изменить условия дня' : 'Добавить условия дня', 'day-requirements', 'ghost', 'settings', 'data-from="repair"')}</div>
+      <label class="field"><span>Причина</span><input class="input" id="repair-reason" value="${esc(absences.length ? 'Отсутствие — ' + nameList : 'Изменение расписания')}"></label>
     </div>`;
   const foot = `${absences.length ? '' : button('Отметить отсутствие', 'absence-from-repair', 'ghost')}${button('Закрыть', 'close-modal', 'ghost')}${button('Подобрать', 'run-repair', 'primary', 'spark')}`;
   openModal({ title: 'Подобрать замены', sub: fmtLongCap(S.date), body, foot });
@@ -2333,6 +2490,7 @@ document.addEventListener('click', async (event) => {
     if (action === 'edit-absence') { openAbsenceSheet(target.dataset.id); return; }
     if (action === 'save-absence') { await saveAbsence(target.dataset.repair === '1'); return; }
     if (action === 'delete-absence') { await deleteAbsence(target.dataset.id); return; }
+    if (action === 'day-requirements') { openDayRequirements(target.dataset.from === 'repair'); return; }
     if (action === 'repair') { openRepair(); return; }
     if (action === 'run-repair') { await runRepair(); return; }
     if (action === 'select-variant') { S.selectedVariant = Number(target.dataset.id); renderRepairPreview(); return; }

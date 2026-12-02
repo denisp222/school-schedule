@@ -14,7 +14,7 @@ CATALOGS=('teachers','classes','rooms','subjects')
 def clean_project(state):
     result=deepcopy(state)
     result.pop('annualDraft',None);result.pop('baseVersions',None)
-    for key in ('days','dayBases','assistantConditions','dayNotices','externalDays','dayVariants'):result[key]={}
+    for key in ('days','dayBases','assistantConditions','dayRequirements','dayNotices','externalDays','dayVariants'):result[key]={}
     for key in ('journal','absences'):result[key]=[]
     from .class_hours import fill_leaders,sync_labels
     fill_leaders(result);sync_labels(result)
@@ -199,11 +199,14 @@ def publish(body:dict):
             if original_start==start:raise ValueError('Выберите дату после начала действующего учебного года.')
             from .rotation import snapshot as cycle_snapshot
             versions=[{'id':uuid4().hex,'start':original_start,'label':'Прежнее расписание','lessons':deepcopy(state['baseLessons']),'plan':deepcopy(state['plan']),**cycle_snapshot(state)}]
-        for day in list(state['days']):
+        for day in sorted(state['days'].keys() | state.get('dayRequirements',{}).keys()):
             if day<start:continue
-            if body['keepDays']:state['dayBases'].setdefault(day,base_for_day(state,day))
+            if body['keepDays']:
+                baseline=base_for_day(state,day)
+                state['dayBases'].setdefault(day,baseline)
+                state['days'].setdefault(day,deepcopy(baseline))
             else:
-                for key in ('days','dayBases','assistantConditions','dayNotices'):state.get(key,{}).pop(day,None)
+                for key in ('days','dayBases','assistantConditions','dayRequirements','dayNotices'):state.get(key,{}).pop(day,None)
                 for row in state['journal']:
                     if row.get('date')==day:row['active']=False
         if not body['keepDays']:
