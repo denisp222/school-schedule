@@ -627,11 +627,81 @@ button.cell { cursor: pointer; }
   text-decoration: line-through;
 }
 .constraint-group { margin: 28px 0; }
-.annual-draft-bar { display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;padding:16px 24px;background:var(--paper-2);border-bottom:1px solid var(--line); }
-.annual-draft-bar small { display:block;margin-top:6px;line-height:1.5; }
-.annual-start { margin:24px 0;padding:20px 0;border-bottom:1px solid var(--line); }
-.annual-start h2 { font-size:18px;margin:0 0 12px; }
-.annual-start p { line-height:1.7;max-width:70ch; }
+.annual-draft-bar { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; padding:14px 20px; }
+.annual-draft-bar small { display:block; margin-top:4px; color:var(--muted); }
+.annual-viewbar, .annual-grid-tools, .annual-staff-toolbar {
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:12px 18px;
+  margin-bottom:16px;
+}
+.annual-viewbar { padding-bottom:14px; border-bottom:1px solid var(--line-strong); }
+.annual-history-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.annual-grid-tools .filter-bar { margin:0; }
+.annual-grid-tools .search { min-width:155px; }
+.annual-staff-toolbar { justify-content:flex-start; align-items:flex-end; }
+.annual-class-picker { width:min(240px,100%); }
+.annual-workspace .rotation-toolbar { margin:0 0 16px; }
+.annual-staff-table { min-width:580px; }
+.annual-staff-table td:first-child { width:27%; }
+.annual-staff-table td:last-child { white-space:nowrap; }
+.annual-staff-load { list-style:none; margin:0; padding:0; display:grid; gap:4px; }
+.annual-staff-load strong { display:inline-block; margin-left:8px; white-space:nowrap; }
+.annual-count-missing { font-weight:650; color:var(--terra-deep); }
+.annual-foot { display:grid; gap:10px; margin-top:18px; }
+.annual-tools, .annual-pending { border:1px solid var(--line); border-radius:var(--r-sm); background:var(--card-2); }
+.annual-tools > summary, .annual-pending > summary { cursor:pointer; padding:11px 14px; font-weight:600; }
+.annual-tools .assistant-actions, .annual-tools ul { margin:0; padding:6px 14px 14px; }
+.annual-tools ul { padding-left:34px; }
+.annual-pending { margin:0 0 16px; }
+.annual-pending > summary { color:var(--terra-deep); }
+.annual-pending ul { list-style:none; padding:0 14px 6px; margin:0; max-height:285px; overflow:auto; }
+.annual-pending li { display:flex; align-items:center; justify-content:space-between; gap:12px; border-top:1px solid var(--line); padding:7px 0; }
+.annual-pending small { display:block; color:var(--muted); }
+.annual-cell .lesson-empty { opacity:.62; }
+.annual-cell:focus-visible { outline:2px solid var(--terra); }
+.annual-grid-hint { color:var(--muted); margin:0 0 12px; }
+.annual-workspace .base-table { min-width:852px; table-layout:fixed; }
+.annual-workspace .base-table th:first-child { width:132px; min-width:132px; }
+.annual-workspace .base-table th { padding:10px 8px; }
+.annual-workspace .base-table td { min-width:90px; width:auto; }
+.annual-assignment-form p, .annual-review p { margin:0; }
+.annual-assignment-row {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) 92px auto;
+  align-items:end;
+  gap:10px;
+  padding:12px 0;
+  border-bottom:1px solid var(--line);
+}
+.annual-assignment-row:first-child { padding-top:0; }
+.annual-assignment-row .input { min-width:0; }
+.annual-assignment-row .annual-remove-row { margin-bottom:5px; }
+.annual-new-teacher-fields {
+  display:grid;
+  grid-column:1 / -1;
+  grid-template-columns:minmax(0,1fr) minmax(100px,165px);
+  gap:12px;
+}
+.annual-new-teacher-fields[hidden], .annual-hours-confirm[hidden], #annual-swap-field[hidden] { display:none; }
+.annual-hours-total { display:flex; gap:18px; padding:10px 12px; border-radius:var(--r-sm); background:var(--paper-2); }
+.annual-review-week { border-top:1px solid var(--line); }
+.annual-review-week:last-child { border-bottom:1px solid var(--line); }
+.annual-review-week > summary { padding:10px 0; cursor:pointer; font-weight:650; }
+.annual-review-week > ul:not(.annual-changes) { margin:0 0 12px; padding-left:22px; }
+.annual-review-week > ul > li + li { margin-top:5px; }
+.annual-review-week .btn { margin-left:8px; }
+.annual-review-week p { padding-bottom:12px; }
+.annual-changes { list-style:none; margin:0 0 12px; padding:0; }
+.annual-changes li { padding:8px 0; }
+.annual-change-time { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); gap:8px; margin-top:4px; color:var(--muted); }
+.annual-change-time > span:last-child { color:var(--ink); }
+.annual-date { width:min(240px,100%); }
+.annual-place-options { display:grid; justify-items:start; gap:8px; }
+.annual-place-options > div { width:100%; color:var(--muted); }
+.annual-place-options > div:empty { display:none; }
 .update-dialog p+p { margin-top:16px; }
 .update-progress { width:100%;height:10px;margin:20px 0 8px;accent-color:var(--forest); }
 .update-settings { max-width: 900px; margin-bottom: 20px; padding: 18px 22px; }
@@ -820,6 +890,13 @@ dialog::backdrop {
 .sheet .modal-head { padding-top: 22px; }
 .sheet .modal-body { flex: 1; }
 .sheet .modal-foot { padding-bottom: 20px; }
+.sheet:has(.annual-review, .annual-lesson-editor, .annual-assignment-form) > form {
+  display:flex;
+  flex-direction:column;
+  height:100%;
+  min-height:0;
+}
+.sheet:has(.annual-review, .annual-lesson-editor, .annual-assignment-form) .modal-body { min-height:0; }
 
 /* forms */
 .form-grid { display: grid; gap: 13px; }
@@ -1263,7 +1340,7 @@ dialog::backdrop {
   .assistant-actions .btn { white-space: normal; }
 }
 .annual-draft-bar{margin:24px 32px 28px;border:1px solid var(--line-strong);border-radius:12px;background:#ebe5da;}
-.annual-draft-bar+.page{padding-top:0;}.annual-start p{margin:12px 0 20px;}
+.annual-draft-bar+.page{padding-top:0;}
 .page-head{gap:20px;margin-bottom:26px;}.filter-bar{gap:16px;align-items:end;flex-wrap:wrap;}.filter-bar .field{margin:0;}
 .assistant-page{max-width:none;width:100%;}.assistant-workspace,.assistant-layout .assistant-workspace{max-width:none;}
 .assistant-layout{grid-template-columns:var(--chat-width,280px) minmax(0,1fr);gap:28px;}.assistant-layout.history-hidden{grid-template-columns:minmax(0,1fr);}.history-hidden>.conversation-sidebar{display:none;}

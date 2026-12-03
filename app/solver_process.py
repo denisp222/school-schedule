@@ -64,6 +64,10 @@ def worker(source,target):
         elif request['kind']=='day-variants':
             from .ai_planner import variants
             result=variants(**request['payload'])
+        elif request['kind']=='base-assignments':
+            from .annual_edit import build_assignments
+            try:result=build_assignments(**request['payload'])
+            except ValueError as exc:result={'message':str(exc)}
         elif request['kind']=='speech':
             from .speech import recognize
             try:result=recognize(**request['payload'])

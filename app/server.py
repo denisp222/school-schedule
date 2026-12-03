@@ -1110,7 +1110,9 @@ def build_annual_week(body: dict):
     if result['status']=='ok':
         token=uuid.uuid4().hex
         from .annual_workspace import workspace
-        week_previews[token]={'revision':snapshot['revision'],'lessons':result['lessons'],'workspace':workspace.get()}
+        from .rotation import editing_week
+        week_previews[token]={'revision':snapshot['revision'],'lessons':result['lessons'],
+                              'workspace':workspace.get(),'cycleWeek':editing_week.get()}
         return {**result,'previewId':token,'revision':snapshot['revision'],
                 'changes':diff_lessons(snapshot['state']['baseLessons'],result['lessons'])}
     return result
@@ -1121,7 +1123,9 @@ def apply_annual_week(body: dict):
     revision=require_revision(body)
     preview=week_previews.get(body.get('previewId'))
     from .annual_workspace import workspace
-    if not preview or preview['revision']!=revision or preview.get('workspace','live')!=workspace.get():
+    from .rotation import editing_week
+    if (not preview or preview['revision']!=revision or preview.get('workspace','live')!=workspace.get()
+            or workspace.get()=='draft' and preview.get('cycleWeek')!=editing_week.get()):
         raise Conflict('Вариант устарел. Составьте неделю заново.')
     def change(state):
         for day in state['days']:

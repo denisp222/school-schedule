@@ -96,6 +96,7 @@ def validate(state):
         candidate['school'].pop('rotation', None)
         candidate['baseLessons'] = deepcopy(lessons)
         candidate['days'] = {}; candidate['dayBases'] = {};candidate['assistantConditions'] = {}
+        candidate['dayRequirements'] = {}
         # Recurrence validation is done once against the real cycle below.
         candidate['externalActivities'] = [];candidate['externalDays'] = {}
         validate_state(candidate)

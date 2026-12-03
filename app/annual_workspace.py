@@ -4,11 +4,13 @@ from copy import deepcopy
 from datetime import date
 from uuid import uuid4
 from fastapi import APIRouter
-from .store import Store
+from .previews import PreviewStore
+from .store import Conflict, Store
 
 workspace=ContextVar('schedule_workspace',default='live')
 router=APIRouter(prefix='/api/annual')
 CATALOGS=('teachers','classes','rooms','subjects')
+assignment_previews = PreviewStore(limit=8, ttl=600)
 
 
 def clean_project(state):
@@ -87,17 +89,19 @@ class DraftStore:
 
     def last_saved_at(self):return self.main.last_saved_at()
 
-    def mutate(self,revision,label,fn,**kwargs):
+    def mutate(self,revision,label,fn,*,whole_cycle=False,**kwargs):
         if kwargs:raise ValueError('Это действие недоступно в редакторе базового расписания.')
         from .model import validate_state
         def change(state):
             draft=state.get('annualDraft')
             if not draft:raise ValueError('Черновик больше не найден.')
             from .rotation import project,merge
-            work=project(draft['state']);result=fn(work)
+            work=deepcopy(draft['state']) if whole_cycle else project(draft['state'])
+            result=fn(work)
             draft.setdefault('undo',[]).append(deepcopy(draft['state']))
             draft['undo']=draft['undo'][-5:];draft['redo']=[]
-            draft['state']=validate_state(merge(draft['state'],work if result is None else result))
+            changed=work if result is None else result
+            draft['state']=validate_state(changed if whole_cycle else merge(draft['state'],changed))
             draft['updated']=Store.now()
         saved=self.main.mutate(revision,'Черновик: '+label,change)
         from .rotation import project
@@ -118,18 +122,27 @@ def allowed_path(path):
 def status():
     value=context().store.read();state=value['state'];draft=state.get('annualDraft')
     return {'revision':value['revision'],'hasDraft':bool(draft),'updated':draft['updated'] if draft else None,
-        'versions':[{'start':r['start'],'label':r.get('label','Базовое расписание')} for r in state.get('baseVersions',[])],
-        'futureDays':sorted(state['days'])}
+        'canUndo':bool(draft and draft.get('undo')), 'canRedo':bool(draft and draft.get('redo')),
+        'versions':[{'start':r['start'],'label':r.get('label','Базовое расписание')}
+                    for r in sorted(state.get('baseVersions',[]),key=lambda row:row['start'])],
+        'futureDays':sorted(state['days'].keys() | state.get('dayRequirements',{}).keys() | state.get('externalDays',{}).keys())}
 
 
 @router.post('/start')
 def start(body:dict):
     server=context()
+    revision=server.require_revision(body)
+    current=server.store.read()
+    if current['revision']!=revision:
+        raise Conflict('Расписание изменилось. Откройте редактор снова.')
+    if current['state'].get('annualDraft'):
+        return DraftStore(server.store).read()
     def change(state):
         if state.get('annualDraft'):return
         state['annualDraft']={'id':uuid4().hex,'updated':Store.now(),'state':clean_project(state)}
-    saved=server.store.mutate(server.require_revision(body),'Создан черновик базового расписания',change)
-    return {'revision':saved['revision'],'state':saved['state']['annualDraft']['state']}
+    saved=server.store.mutate(revision,'Создан черновик базового расписания',change)
+    from .rotation import project
+    return {'revision':saved['revision'],'state':project(saved['state']['annualDraft']['state'])}
 
 
 @router.post('/discard')
@@ -151,22 +164,62 @@ def clear(body:dict):
 @router.post('/move')
 def move(body:dict):
     server=context();target=server.require_day(body.get('targetDate',''))
-    from .model import parse_date,slot_feasible
+    from .annual_edit import placement,place_through_cycle
+    from .model import parse_date
     from .schemas import integer
     period=integer(body.get('period'),'Номер урока',minimum=1,maximum=8)
-    def change(state):
-        source=next((l for l in state['baseLessons'] if l['id']==body.get('lessonId')),None)
-        other=next((l for l in state['baseLessons'] if l['id']==body.get('targetId')),None)
-        if not source:raise ValueError('Исходный урок больше не найден.')
-        if source.get('locked') or other and other.get('locked'):raise ValueError('Сначала снимите закрепление с переносимых уроков.')
-        original=(source['day'],source['period']);source.update(day=parse_date(target).weekday(),period=period)
-        changed=[source]
-        if other:
-            if other is source:raise ValueError('Выберите другую клетку.')
-            other.update(day=original[0],period=original[1]);changed.append(other)
-        for lesson in changed:
-            if not slot_feasible(state,lesson,lesson['day'],lesson['period']):raise ValueError('Выбранное место нарушает доступность учителя, класса, кабинета или правило предмета.')
-    return DraftStore(server.store).mutate(server.require_revision(body),'Перестановка в базовой неделе',change)
+    all_weeks=body.get('allWeeks',False)
+    if type(all_weeks) is not bool:
+        raise ValueError('Укажите, к каким неделям применить перестановку.')
+    change=place_through_cycle if all_weeks else placement
+    return DraftStore(server.store).mutate(server.require_revision(body),'Правка урока в базовой неделе',
+                                          lambda state: change(state,body,parse_date(target).weekday(),period),
+                                          whole_cycle=all_weeks)
+
+
+@router.post('/assignments/preview')
+def preview_assignments(body:dict):
+    from .annual_edit import change_assignments,build_assignments
+    from .model import validate_state
+    from .solver_process import calculate,isolated
+
+    server=context()
+    current=server.store.read()
+    if current['revision']!=server.require_revision(body):
+        raise Conflict('Расписание изменилось. Откройте распределение часов снова.')
+    draft=current['state'].get('annualDraft')
+    if not draft:
+        raise ValueError('Откройте редактор базового расписания.')
+    work=draft['state']
+    plans,teachers,paired=change_assignments(work,body,lambda record:server._default_record('teachers',record))
+    args={'state':work,'class_id':body['classId'],'subject_id':body['subjectId'],'plans':plans,
+          'teachers':teachers,'paired':paired}
+    result=calculate('base-assignments',args) if isolated() else build_assignments(**args)
+    if result.get('message'):
+        raise ValueError(result['message'])
+    proposal=validate_state(result['state'])
+    token=uuid4().hex
+    assignment_previews[token]={'revision':current['revision'],'state':proposal}
+    return {'previewId':token,'revision':current['revision'],'assignments':plans,'newTeachers':teachers,'weeks':result['weeks']}
+
+
+@router.post('/assignments/apply')
+def apply_assignments(body:dict):
+    server=context()
+    revision=server.require_revision(body)
+    proposal=assignment_previews.get(body.get('previewId'))
+    if not proposal or proposal['revision']!=revision:
+        raise Conflict('Просмотр устарел. Проверьте распределение часов ещё раз.')
+    return DraftStore(server.store).mutate(revision,'Распределены часы преподавателей',
+                                          lambda _:proposal['state'],whole_cycle=True)
+
+
+@router.get('/slots')
+def slots(planId: str):
+    from .annual_edit import free_slots
+
+    snapshot=DraftStore(context().store).read()
+    return {'revision':snapshot['revision'],'slots':free_slots(snapshot['state'],planId)}
 
 
 @router.post('/publish')
@@ -181,7 +234,8 @@ def publish(body:dict):
         report=plan_report(work)
         from .model import lesson_key
         planned={lesson_key(p) for p in work['plan']}
-        if any(lesson_key(l) not in planned for l in work['baseLessons']):
+        weeks=work.get('rotationWeeks') or {'1':work['baseLessons']}
+        if any(lesson_key(l) not in planned for rows in weeks.values() for l in rows):
             raise ValueError('В сетке есть уроки вне учебного плана. Добавьте их в план или уберите из черновика.')
         errors=[r for r in publication_issues(work) if r['level']=='error']
         if errors:raise ValueError('Сначала исправьте ошибки черновика: '+errors[0]['message'])
@@ -245,13 +299,27 @@ def publish(body:dict):
 
 @router.get('/review')
 def review():
-    from .model import issues,plan_report,lesson_key
-    work=DraftStore(context().store).read()['state']
+    from .model import diff_lessons,plan_report,lesson_key
+    from .rotation import editing_week,project
+
+    current=context().store.read()
+    live=current['state']
+    draft=live.get('annualDraft')
+    if not draft:
+        raise ValueError('Откройте редактор базового расписания.')
+    work=draft['state']
     checks=publication_issues(work)
     planned={lesson_key(p) for p in work['plan']}
-    unplanned=[l['id'] for l in work['baseLessons'] if lesson_key(l) not in planned]
-    if unplanned:checks.append({'level':'error','code':'unplanned','message':'В сетке есть уроки вне учебного плана.','lessonIds':unplanned})
-    return {'report':plan_report(work),'issues':checks}
+    weeks=[]
+    for week,lessons in sorted((work.get('rotationWeeks') or {'1':work['baseLessons']}).items()):
+        unplanned=[l['id'] for l in lessons if lesson_key(l) not in planned]
+        if unplanned:checks.append({'level':'error','code':'unplanned','message':'В сетке есть уроки вне учебного плана.',
+                                    'lessonIds':unplanned,'cycleWeek':int(week)})
+        report=plan_report({**work,'baseLessons':lessons})
+        original=live.get('rotationWeeks',{}).get(week,live['baseLessons'])
+        changes=diff_lessons(original,lessons)
+        weeks.append({'week':int(week),'report':report,'changes':changes,'count':len(lessons)})
+    return {'revision':current['revision'],'report':plan_report(project(work,editing_week.get())),'issues':checks,'weeks':weeks}
 
 
 @router.post('/history')

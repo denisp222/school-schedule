@@ -1822,22 +1822,25 @@ function weekTiles(view, lessons, extra, {gap = false, removed = [], actual = []
   return tiles.join('') || lessonTile(gap ? {status:'gap'} : {});
 }
 
-function renderWeek() {
-  if(S.weekOverview!==false)return renderBaseOverview();
-  const kind = S.weekKind;
-  const id = weekEntityId();
-  const field = kind === 'classes' ? 'classIds' : kind==='rooms'?'roomIds':'teacherIds';
-  const monday = !S.weekActual&&S.data.school.rotation?baseCycleMonday():mondayOf(S.date);
+function renderWeek(embedded = false) {
+  if (!embedded && S.weekOverview!==false) return renderBaseOverview();
+  const kind = embedded ? S.annualWeekKind || 'classes' : S.weekKind;
+  const entities = S.data[kind].filter(item=>!item.archived);
+  const id = embedded ? (kind==='classes' ? annualClassId()
+    : entities.find(item=>item.id===S.annualWeekEntity)?.id || entities[0]?.id || '') : weekEntityId();
+  const actual = !embedded && S.weekActual;
+  const field = {classes:'classIds',rooms:'roomIds',teachers:'teacherIds'}[kind];
+  const monday = !actual && S.data.school.rotation ? baseCycleMonday() : mondayOf(S.date);
   const days = [0, 1, 2, 3, 4].map((offset) => addDays(monday, offset));
-  const source = S.weekActual
+  const source = actual
     ? Object.fromEntries(days.map((date) => [date, lessonsFor(date)]))
     : Object.fromEntries(days.map((date) => [date, datedBaseWeek(date).filter(l => Number(l.day) === dayIndex(date))]));
-  const original = S.weekActual ? Object.fromEntries(days.map(date => [date, baseFor(date)])) : {};
+  const original = actual ? Object.fromEntries(days.map(date => [date, baseFor(date)])) : {};
   const rows = S.data.school.bells.map((bell, index) => {
     const period = index + 1;
     const cells = days.map((date) => {
       const lessons = (source[date] || []).filter((lesson) => (lesson[field] || []).includes(id) && Number(lesson.period) === period);
-      const extra=S.weekActual?externalForDate(date).filter(r=>r.first<=period&&period<=r.last&&(kind==='teachers'?r.teacherId===id:kind==='rooms'&&r.roomId===id)):baseExternalRows(dayIndex(date),period,kind,id);
+      const extra=actual?externalForDate(date).filter(r=>r.first<=period&&period<=r.last&&(kind==='teachers'?r.teacherId===id:kind==='rooms'&&r.roomId===id)):baseExternalRows(dayIndex(date),period,kind,id);
       const allPeriods = (source[date] || []).filter((lesson) => (lesson[field] || []).includes(id)).map((lesson) => Number(lesson.period));
       const first = Math.min(...allPeriods);
       const last = Math.max(...allPeriods);
@@ -1847,10 +1850,27 @@ function renderWeek() {
         const {title, status} = externalDisplay(activity, kind);
         return status ? title + ' · ' + LESSON_STATUSES[status] : title;
       }), removed.map(lesson => describe(lesson) + ' · ' + LESSON_STATUSES[removedLessonStatus(lesson, source[date])])).join(' · ');
+      if (embedded) return `<td>${annualCell(kind,id,date,period,lessons,extra,
+        `${DAYS[dayIndex(date)]}, урок ${period}, ${summary || (gap?'окно':'нет занятия')}`,gap)}</td>`;
       return `<td><button type="button" class="week-edit" draggable="${lessons.length && (S.workspace==='draft'||S.weekActual)?'true':'false'}" ${(S.workspace==='draft'||S.weekActual)?'data-week-edit="1"':''} data-lesson="${esc(lessons[0]?.id || '')}" data-date="${date}" data-scope="${S.weekActual ? 'day' : 'base'}" data-row-kind="${kind}" data-row="${esc(id)}" data-period="${period}" aria-label="${esc(DAYS[dayIndex(date)] + ', урок ' + period + ': ' + (summary || (gap ? 'окно' : 'нет занятия')))}">${weekTiles(kind, lessons, extra, {gap, removed, actual:source[date]})}</button></td>`;
     }).join('');
     return `<tr><th><span class="pnum">${period}</span><small>${esc(bell)}</small></th>${cells}</tr>`;
   }).join('');
+  const table = `<div class="table-card"><div class="table-scroll"><table class="week-table">
+    <thead><tr><th>Урок</th>${days.map(date=>`<th>${DAYS[dayIndex(date)]}${embedded||S.workspace==='draft'?'':`<small>${fmtShort(date)}</small>`}</th>`).join('')}</tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div></div>`;
+  if (embedded) {
+    return `<div class="annual-staff-toolbar">
+      ${kind==='classes' ? annualClassSelect() : `<label class="field annual-class-picker">
+        <span>${kind==='teachers'?'Преподаватель':'Кабинет'}</span><select class="input" id="annual-week-entity">
+          ${entities.map(item=>annualOption(item.id,item.name,id===item.id)).join('')}
+        </select></label>`}
+      <div class="segmented" role="group" aria-label="Чьё расписание">
+        ${[['classes','Класс'],['teachers','Учитель'],['rooms','Кабинет']].map(([key,title])=>`<button type="button" class="${key===kind?'active':''}" aria-pressed="${key===kind}" data-action="annual-week-kind" data-kind="${key}">${title}</button>`).join('')}
+      </div>
+    </div>${id?table:notice('Добавьте записи в справочники, чтобы заполнить расписание.')}`;
+  }
   const total = days.reduce((sum, date) => sum + (source[date] || []).filter((lesson) => (lesson[field] || []).includes(id)).length, 0);
   const actions = `
     ${S.workspace==='draft'?'':`<label class="check"><input type="checkbox" id="week-actual" ${S.weekActual ? 'checked' : ''}>С учётом изменений</label>${button('Изменить базовое расписание','annual-open','primary')}`}
@@ -1868,14 +1888,7 @@ function renderWeek() {
         <select class="input" id="week-entity" style="max-width:320px">${S.data[kind].map((item) => `<option value="${esc(item.id)}" ${item.id === id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select>
         <span class="muted">${S.workspace==='draft'||S.weekActual?'Двойной щелчок по клетке: изменить или добавить урок':'Изменения базовой недели готовятся отдельным черновиком.'}</span>
       </div>
-      <div class="table-card">
-        <div class="table-scroll">
-          <table class="week-table">
-            <thead><tr><th>Урок</th>${days.map((date) => `<th>${DAYS[dayIndex(date)]}${S.workspace==='draft'?'':`<small>${fmtShort(date)}</small>`}</th>`).join('')}</tr></thead>
-            <tbody>${rows}</tbody>
-          </table>
-        </div>
-      </div>
+      ${table}
       ${renderLoadLocator(kind,id)}
       <div style="margin-top:12px">${notice('Это постоянное расписание на учебный год. Ежедневные замены и отсутствия находятся на странице «Расписание на день» и не меняют эту неделю.', 'info')}</div>
     </div>`;
@@ -2403,7 +2416,7 @@ function render() {
     settings: renderSettings, history: renderHistory, help: renderHelp,
   };
   const scroll = $('#main').scrollTop;
-  $('#main').innerHTML = (S.workspace==='draft'?annualDraftBanner():'')+(pages[S.page] || renderDay)();
+  $('#main').innerHTML = (S.workspace==='draft'&&S.page!=='annual'?annualDraftBanner():'')+(pages[S.page] || renderDay)();
   $('#main').scrollTop = scroll;
   if (S.page === 'reports' && !S.report) ensureReport();
   if (S.page === 'history' && !S.history) ensureHistory();
@@ -2503,9 +2516,9 @@ document.addEventListener('click', async (event) => {
     if (action === 'changes') { openChanges(); return; }
     if (action === 'issues') { openIssues(); return; }
     if (action === 'reset-day') { await resetDay(); return; }
-    if (action === 'new-entity') { const kind=target.dataset.kind||S.dirKind;if(kind==='plan'&&S.workspace!=='draft'){await openAnnualDraft();S.page='plan';render();}openEntitySheet(kind); return; }
-    if (action === 'edit-entity') { if(target.dataset.kind==='plan'&&S.workspace!=='draft'){await openAnnualDraft();S.page='plan';render();}openEntitySheet(target.dataset.kind, target.dataset.id); return; }
-    if (action === 'delete-entity') { if(target.dataset.kind==='plan'&&S.workspace!=='draft'){await openAnnualDraft();S.page='plan';render();}await deleteEntity(target.dataset.kind, target.dataset.id); return; }
+    if (action === 'new-entity') { const kind=target.dataset.kind||S.dirKind;if(kind==='plan'&&S.workspace!=='draft'){await openAnnualDraft({navigate:false});render();}openEntitySheet(kind); return; }
+    if (action === 'edit-entity') { if(target.dataset.kind==='plan'&&S.workspace!=='draft'){await openAnnualDraft({navigate:false});render();}openEntitySheet(target.dataset.kind, target.dataset.id); return; }
+    if (action === 'delete-entity') { if(target.dataset.kind==='plan'&&S.workspace!=='draft'){await openAnnualDraft({navigate:false});render();}await deleteEntity(target.dataset.kind, target.dataset.id); return; }
     if (action === 'remove-lesson') { await removeLesson(); return; }
     if (action === 'plan-check') { await checkPlan(); return; }
     if (action === 'build-week') { await buildAnnualWeek(); return; }
@@ -2790,6 +2803,10 @@ document.addEventListener('drop', async (event) => {
   if (!cell || !S.dragLesson) return;
   event.preventDefault();
   const sourceId = S.dragLesson.id;
+  if (S.page==='annual' && S.dragLesson.scope==='base') {
+    await dropAnnualLesson(cell,S.dragLesson);
+    return;
+  }
   if(cell.dataset.date && cell.dataset.date!==S.dragLesson.date) {
     if(S.workspace==='draft' && S.dragLesson.scope==='base') {
       const field={teachers:'teacherIds',classes:'classIds',rooms:'roomIds'}[cell.dataset.rowKind];
