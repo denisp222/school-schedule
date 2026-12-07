@@ -25,7 +25,8 @@ def calculate(kind, payload):
         command+=['--solver-worker',str(source),str(target)]
         try:
             resources=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parents[1]))
-            process=subprocess.run(command,timeout={'day':30,'day-variants':55,'annual':60,'speech':170}.get(kind,30),
+            process=subprocess.run(command,timeout={'day':30,'day-variants':150,'annual':60,'base-repair':55,
+                                                    'base-multi-move':75,'speech':170}.get(kind,30),
                                    cwd=resources if kind=='speech' else None,
                                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),capture_output=True)
             if process.returncode or not target.exists():
@@ -67,6 +68,14 @@ def worker(source,target):
         elif request['kind']=='base-assignments':
             from .annual_edit import build_assignments
             try:result=build_assignments(**request['payload'])
+            except ValueError as exc:result={'message':str(exc)}
+        elif request['kind']=='base-repair':
+            from .annual_repair import rearrangements
+            try:result=rearrangements(**request['payload'])
+            except ValueError as exc:result={'message':str(exc)}
+        elif request['kind']=='base-multi-move':
+            from .annual_repair import batch_rearrangements
+            try:result=batch_rearrangements(**request['payload'])
             except ValueError as exc:result={'message':str(exc)}
         elif request['kind']=='speech':
             from .speech import recognize

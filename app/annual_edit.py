@@ -35,13 +35,6 @@ def change_assignments(state, body, make_teacher):
     names = {' '.join(t['name'].casefold().replace('ё', 'е').split()) for t in state['teachers']}
     picked = set()
     before_hours = sum(row['hours'] for row in old)
-    plan_hours = Counter()
-    other_hours = Counter()
-    for row in state['plan']:
-        for teacher in row['teacherIds']:
-            plan_hours[teacher] += row['hours']
-            if row not in old:
-                other_hours[teacher] += row['hours']
     for row in rows:
         hours = integer(row.get('hours'), 'Часы в неделю', minimum=1, maximum=40)
         teacher_id = row.get('teacherId')
@@ -70,17 +63,13 @@ def change_assignments(state, body, make_teacher):
         if teacher_id in picked:
             raise ValueError('Укажите для каждого преподавателя общее число его часов одной строкой.')
         picked.add(teacher_id)
-        norm = teacher.get('weeklyTarget')
-        load = other_hours[teacher_id] + hours
-        if norm is not None and load > max(norm, plan_hours[teacher_id]):
-            raise ValueError(f"{teacher['name']} получит {load} ч при норме {norm} ч. Измените норму в карточке учителя или распределите часы.")
         previous = by_teacher.get(teacher_id)
         plan = deepcopy(previous) if previous else {
             'id': uuid4().hex, 'classIds': [class_id], 'subjectId': subject_id, 'teacherIds': [teacher_id],
             'roomIds': deepcopy(old[0]['roomIds']) if old else [], 'confirmed': True,
             'maxPerDay': max((r.get('maxPerDay', 2) for r in old), default=2),
         }
-        plans.append({**plan, 'hours': hours})
+        plans.append({**plan, 'hours': hours, 'confirmed': True})
 
     hours = sum(row['hours'] for row in plans)
     if hours > 40:
@@ -271,10 +260,6 @@ def free_slots(state, plan_id):
                 if row['subjectId'] == plan['subjectId']:
                     subjects[day, cid, group].add(period)
         rooms_busy.update((day, period, ident) for ident in row['roomIds'])
-    for tid, times in teacher_times.items():
-        norm = index['teachers'][tid].get('weeklyTarget')
-        if norm is not None and sum(map(len, times.values())) + count > norm:
-            return []
     rooms = [plan['roomIds']] if plan['roomIds'] else []
     if len(plan['teacherIds']) == 1:
         rooms.extend([r['id']] for r in sorted(state['rooms'], key=lambda row: (assembly_hall(row), row['name']))
@@ -322,8 +307,8 @@ def _placement_block(state, rows, lesson):
     return next((block for block in blocks if lesson in block), [lesson])
 
 
-def placement(state, body, day, period):
-    """Apply a move, an exchange or a placement from the plan to one week."""
+def proposed_placement(state, body, day, period):
+    """Build the requested change before checking its neighbours."""
     rows = state['baseLessons']
     by_id = {l['id']: l for l in rows}
     room_ids = body.get('roomIds')
@@ -339,8 +324,6 @@ def placement(state, body, day, period):
     remove = body.get('remove', False)
     if type(remove) is not bool or remove and (target_id or plan_id):
         raise ValueError('Выберите отдельное действие для занятия.')
-    old_errors = {(r['code'], r['message'], tuple(sorted(r['lessonIds']))) for r in model.issues(state, rows)
-                  if r['level'] == 'error'}
     if plan_id:
         if lesson_id or target_id:
             raise ValueError('Выберите свободную клетку для нового занятия.')
@@ -390,23 +373,33 @@ def placement(state, body, day, period):
                 changed.extend({**row, 'day': source['day'], 'period': row['period'] + offset} for row in partner)
         ids = {l['id'] for l in block + partner}
         after = [l for l in rows if l['id'] not in ids] + changed
+    return after, changed
 
+
+def verify_placement(state, rows, after, changed):
+    old_errors = {(r['code'], r['message'], tuple(sorted(r['lessonIds']))) for r in model.issues(state, rows)
+                  if r['level'] == 'error'}
     bad = [row['message'] for row in model.issues(state, after) if row['level'] == 'error'
            and (row['code'], row['message'], tuple(sorted(row['lessonIds']))) not in old_errors]
     if bad:
         raise ValueError(' '.join(dict.fromkeys(bad[:4])))
-    if any(not model.slot_feasible(state, row, row['day'], row['period']) for row in changed):
-        raise ValueError('Выбранное место нарушает доступность учителя, класса, кабинета или правило предмета.')
     index = model.indexes(state)
+    external = {row['day']: occupancy(state,row['day']) for row in changed}
+    if any(not model.slot_feasible(state, row, row['day'], row['period'], index=index, external_slots=external[row['day']])
+           for row in changed):
+        raise ValueError('Выбранное место нарушает доступность учителя, класса, кабинета или правило предмета.')
     for tid in {t for lesson in changed for t in lesson['teacherIds']}:
         teacher = index['teachers'][tid]
         previous = [l for l in rows if tid in l['teacherIds']]
         current = [l for l in after if tid in l['teacherIds']]
-        norm = teacher.get('weeklyTarget')
-        if norm is not None and len(current) > max(norm, len(previous)):
-            raise ValueError(f"{teacher['name']} превышает недельную норму.")
         if len({l['day'] for l in current}) > max(teacher.get('maxDays', 5), len({l['day'] for l in previous})):
             raise ValueError(f"{teacher['name']} превышает число рабочих дней.")
+
+
+def placement(state, body, day, period):
+    """Apply a move, an exchange or a placement from the plan to one week."""
+    after, changed = proposed_placement(state, body, day, period)
+    verify_placement(state, state['baseLessons'], after, changed)
     state['baseLessons'] = sorted(after, key=lambda row: (row['day'], row['period'], row['id']))
 
 

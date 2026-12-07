@@ -203,10 +203,12 @@ function showAnnualAssignment(classId, subjectId, input, result) {
     </div>`,
     foot:'<button type="button" class="btn ghost" id="annual-assignment-back">Изменить часы</button><button type="submit" class="btn primary">Сохранить распределение</button>',
     submit:async ()=>{
-      const saved=await api('/annual/assignments/apply',{revision:result.revision,previewId:result.previewId});
+      const saved=await withScheduleCalculation('Сохраняем учебный план',()=>
+        api('/annual/assignments/apply',{revision:result.revision,previewId:result.previewId}));
       if (needsSlots) {
         S.annualTab='week'; S.annualClass=classId; S.annualWeekKind='classes'; S.annualPendingOpen=true;
-        const week=result.weeks.find(row=>row.missing.length).week;
+        const missingWeeks=result.weeks.filter(row=>row.missing.length);
+        const week=missingWeeks.find(row=>row.week===S.rotationWeek)?.week || missingWeeks[0].week;
         S.rotationWeek=week;
       }
       closeSheet();
@@ -273,8 +275,7 @@ function openAnnualLesson({date, period: rawPeriod, lesson = '', lessonIds = '[]
         <label class="field"><span>Номер урока</span><select class="input" name="period">${periods.map(p=>annualOption(p,p,p===period)).join('')}</select></label>
       </div>
       <div class="form-grid" id="annual-place-rooms"></div>
-      ${existing ? `<label class="field" id="annual-swap-field" hidden><span>Обменять с занятием</span><select class="input" name="targetId"></select></label>
-        <label class="check"><input type="checkbox" name="locked" ${existing.locked?'checked':''}>Закрепить время урока</label>
+      ${existing ? `<label class="check"><input type="checkbox" name="locked" ${existing.locked?'checked':''}>Закрепить время урока</label>
         ${S.data.school.rotation?'<label class="check"><input type="checkbox" name="allWeeks">Применить ко всем четырём неделям</label>':''}
         <div>${button('Назначения учителей этого класса','annual-staff-for','ghost','',`data-class="${esc(existing.classIds[0])}"`)}</div>` : ''}
     </div>`,
@@ -284,13 +285,10 @@ function openAnnualLesson({date, period: rawPeriod, lesson = '', lessonIds = '[]
       const data=new FormData(form);
       const rooms=data.getAll('roomId').filter(Boolean);
       const selectedRoomUnchanged=existing && rooms.join()===existing.roomIds.join();
-      const saved=await api('/annual/move',{revision:S.revision,lessonId:existing?.id,planId:data.get('planId'),
+      await saveAnnualMove({lessonId:existing?.id,planId:data.get('planId'),
         targetDate:addDays(weekStart,Number(data.get('weekday'))),period:Number(data.get('period')),
-        roomIds:selectedRoomUnchanged?null:rooms,locked:data.has('locked'),targetId:data.get('targetId')||null,
+        roomIds:selectedRoomUnchanged?null:rooms,locked:data.has('locked'),
         allWeeks:data.has('allWeeks')});
-      closeSheet();
-      updateAnnualState(saved);
-      toast('Урок сохранён в редакторе.');
     },
   });
   const form=$('#sheet-form');
@@ -305,15 +303,7 @@ function openAnnualLesson({date, period: rawPeriod, lesson = '', lessonIds = '[]
         ${annualOption('','Без кабинета',!current[i])}${roomOptions.map(r=>annualOption(r.id,r.name,r.id===current[i])).join('')}
       </select></label>`).join('');
   }
-  function drawSwap() {
-    if (!existing) return;
-    const other=S.data.baseLessons.filter(l=>l.id!==existing.id && l.day===Number(choose('weekday').value)
-      && l.period===Number(choose('period').value) && l.classIds.some(c=>existing.classIds.includes(c)));
-    $('#annual-swap-field').hidden=!other.length;
-    choose('targetId').disabled=!other.length;
-    choose('targetId').innerHTML=annualOption('','Без обмена')+other.map(l=>annualOption(l.id,describe(l))).join('');
-  }
-  drawRooms(); drawSwap();
+  drawRooms();
   const search=$('#annual-find-slots');
   const free=$('#annual-free-slots');
   async function findSlots() {
@@ -329,7 +319,7 @@ function openAnnualLesson({date, period: rawPeriod, lesson = '', lessonIds = '[]
         return;
       }
       if (!result.slots.length) {
-        free.textContent='Свободных мест не найдено. Попробуйте переставить соседние уроки в сетке.';
+        free.textContent='Свободных мест не найдено. Выберите день и урок для подбора перестановок.';
         return;
       }
       free.innerHTML=`<label class="field"><span>Свободное место</span><select class="input">
@@ -353,40 +343,82 @@ function openAnnualLesson({date, period: rawPeriod, lesson = '', lessonIds = '[]
   choose('planId')?.addEventListener('change',()=>{ drawRooms(); free.textContent=''; });
   search?.addEventListener('click',findSlots);
   if (planId && search) findSlots();
-  choose('weekday').addEventListener('change',drawSwap);
-  choose('period').addEventListener('change',drawSwap);
   $('#annual-unplace')?.addEventListener('click', async()=>{
     if (!await askConfirm({title:'Снять урок с сетки?',text:'Часы останутся в плане, их можно расставить заново.',yes:'Снять с сетки'})) return;
     try {
-      const saved=await api('/annual/move',{revision:S.revision,lessonId:existing.id,
-        targetDate:addDays(weekStart,existing.day),period:existing.period,remove:true});
+      const saved=await withScheduleCalculation('Снимаем урок с сетки',()=>
+        api('/annual/move',{revision:S.revision,lessonId:existing.id,
+          targetDate:addDays(weekStart,existing.day),period:existing.period,remove:true}));
       closeSheet(); S.annualPendingOpen=true; updateAnnualState(saved);
     } catch (error) { sheetError(error.message); }
   });
 }
 
+async function saveAnnualMove(input) {
+  const result = await withScheduleCalculation('Проверяем место для урока', () =>
+    api('/annual/move', {...input, revision:S.revision, withOptions:true}));
+  if (result.variants) {
+    showAnnualMoves(result);
+    return;
+  }
+  closeSheet();
+  if (S.page==='day') {
+    S.data=result.state;
+    S.revision=result.revision;
+    await loadDay();
+  }
+  updateAnnualState(result);
+  toast('Урок сохранён в редакторе.');
+}
+
+function showAnnualMoves(result, index = 0) {
+  const option = result.variants[index];
+  const rotating = !!S.data.school.rotation;
+  openSheet({
+    title: 'Перестановки в базовом расписании',
+    body: `<div class="form-grid annual-review">
+      ${result.variants.length > 1 ? `<div class="variant-strip">${result.variants.map((item, i) =>
+        `<button type="button" class="variant-card ${i===index?'active':''}" aria-pressed="${i===index}" data-base-variant="${i}">
+          <strong>${i===0?'Основной вариант':`Вариант ${i+1}`}</strong>
+          <span>Изменений · ${item.weeks.reduce((sum,w)=>sum+w.changes.length,0)}</span>
+        </button>`).join('')}</div>` : ''}
+      ${option.weeks.map(week => `<section class="annual-review-week">
+        ${rotating ? `<h3>Неделя ${week.week}</h3>` : ''}
+        ${week.newGaps ? notice(`Добавятся окна у учеников · ${week.newGaps}`, 'warn') : ''}
+        ${annualChanges(week.changes)}
+      </section>`).join('')}</div>`,
+    foot: button('Назад','close-sheet','ghost')+'<button type="submit" class="btn primary">Сохранить в редакторе</button>',
+    submit: async () => {
+      const saved = await withScheduleCalculation('Сохраняем перестановку', () =>
+        api('/annual/move/apply', {revision:result.revision, previewId:option.id}));
+      closeSheet();
+      if (S.page==='day') {
+        S.data=saved.state;
+        S.revision=saved.revision;
+        await loadDay();
+      }
+      updateAnnualState(saved);
+      toast('Перестановка сохранена в редакторе.');
+    },
+  });
+  $$('#sheet-body [data-base-variant]').forEach(node=>node.addEventListener('click',()=>
+    showAnnualMoves(result, Number(node.dataset.baseVariant))));
+}
+
 async function dropAnnualLesson(cell, drag) {
   const source=S.data.baseLessons.find(row=>row.id===drag.id);
-  const target=S.data.baseLessons.find(row=>row.id===cell.dataset.lesson);
   clearDropTargets();
   $$('.week-edit.dragging').forEach(item=>item.classList.remove('dragging'));
   S.dragLesson=null;
   S.suppressClickUntil=Date.now()+900;
-  if (!source || cell.dataset.action!=='annual-cell' || target===source) return;
+  if (!source || cell.dataset.action!=='annual-cell' ||
+      source.day===dayIndex(cell.dataset.date) && source.period===Number(cell.dataset.period)) return;
   if (cell.dataset.row!==drag.row || cell.dataset.rowKind!==drag.rowKind) {
     toast('Выберите место в строке этого класса, учителя или кабинета.','error');
     return;
   }
-  if (JSON.parse(cell.dataset.lessonIds).length>1) {
-    toast('В клетке несколько занятий. Выберите конкретный обмен в редакторе урока.','error');
-    return;
-  }
-  if (target && !await askConfirm({title:'Обменять занятия?',text:`${describe(source)} ↔ ${describe(target)}`,yes:'Обменять занятия'})) return;
   try {
-    const saved=await api('/annual/move',{revision:S.revision,lessonId:source.id,targetId:target?.id,
-      targetDate:cell.dataset.date,period:Number(cell.dataset.period)});
-    updateAnnualState(saved);
-    toast('Перестановка сохранена в редакторе.');
+    await saveAnnualMove({lessonId:source.id,targetDate:cell.dataset.date,period:Number(cell.dataset.period)});
   } catch (error) { toast(error.message,'error'); }
 }
 

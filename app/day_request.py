@@ -23,6 +23,7 @@ _SEQUENCE = re.compile(r'\bподряд\b|\bдруг\s+за\s+друг\w*\b|\bб
 _PLACE = re.compile(r'\b(?:постав\w*|перенес\w*|перенест\w*|закреп\w*|провес\w*|провед\w*)\b')
 _COUNT = {'два':2,'две':2,'три':3,'четыре':4}
 _NEGATE_SEQUENCE = re.compile(r'\b(?:убрат\w*|убер\w*|сня\w*|отмен\w*|не\s+(?:став\w*|надо|нужно))\b')
+TEACHING = re.compile(r'\b(?:будет\s+вест[иь]|будет\s+проводить|ведет|поведет|проведет|возьмет)\b')
 
 
 def _normalize(text):
@@ -114,6 +115,66 @@ def _subject_mentions(state,clause):
         if sum(other==stem for other in stems.values())==1 or all(word in clause for word in names[ident][1:]):
             mentions.add(ident)
     return mentions
+
+
+def teaching_scopes(state, message):
+    """Resolve class, subject and new teacher when all three are named."""
+    for segment in _clauses(message):
+        pieces = re.split(r',\s+|\s+а\s+', segment)
+        for clause in pieces:
+            if not TEACHING.search(clause) or re.search(r'\b(?:не\s+(?:будет|ведет|поведет|проведет|возьмет)|или)\b', clause):
+                continue
+            if _JOINT.search(clause) or _INDIVIDUAL.search(clause):
+                continue
+            references = mentioned_entities(state, clause)
+            classes, teachers = references['classes'], references['teachers']
+            subjects = references['subjects'] or _subject_mentions(state, clause)
+            if len(classes) == len(subjects) == len(teachers) == 1:
+                yield next(iter(classes)), next(iter(subjects)), next(iter(teachers)), _periods(clause)
+
+
+def _teacher_replacements(state, day, lessons, messages):
+    from .day_conditions import recover_requested_lessons, requirements_for
+    from .model import base_for_day
+    from .substitutions import validate
+
+    scopes = []
+    actions = {}
+    questions = []
+    classes = {row['id']: row['name'] for row in state['classes']}
+    subjects = {row['id']: row['name'] for row in state['subjects']}
+    teachers = {row['id']: row['name'] for row in state['teachers']}
+    for message in messages:
+        for cid, sid, tid, periods in teaching_scopes(state, message):
+            scopes.append((cid, sid, tid, periods))
+    if not scopes:
+        return actions, questions, set()
+    references = [{'type':'replace_teacher','lessonId':l['id']} for l in base_for_day(state,day)
+                  if any(l['classIds']==[cid] and l['subjectId']==sid and (not periods or l['period'] in periods)
+                         for cid,sid,_,periods in scopes)]
+    cancellations = [row for row in requirements_for(state,day) if row['type']=='cancel_lesson']
+    available = lessons + recover_requested_lessons(state,day,references+cancellations,lessons)
+    for cid, sid, tid, periods in scopes:
+        matching = [l for l in available if l['classIds'] == [cid] and l['subjectId'] == sid
+                    and (not periods or l['period'] in periods)]
+        if not matching:
+            questions.append(f"{classes[cid]} · {subjects[sid]}: в выбранный день нет подходящих уроков.")
+        for lesson in matching:
+            ident = lesson['id']
+            actions[ident] = None
+            if lesson['teacherIds'] == [tid]:
+                continue
+            action = {'type':'replace_teacher', 'lessonId':ident,
+                      'originalTeacherId':lesson['teacherIds'][0], 'teacherId':tid}
+            try:
+                validate(state, lesson, action)
+            except ValueError as exc:
+                question = f"{classes[cid]} · {subjects[sid]} · {teachers[tid]}. {exc}"
+                if question not in questions:
+                    questions.append(question)
+                continue
+            actions[ident] = action
+    return actions, questions, {(cid,sid) for cid,sid,_,_ in scopes}
 
 
 def lesson_requests(state,day,messages):
@@ -376,8 +437,10 @@ def ground_reply(raw, state, day, messages):
     explicit,pupil_questions,teacher_scopes,pupil_scopes=school_day_actions(state,day,messages)
     placements,sequence_questions,sequence_scopes=lesson_requests(state,day,messages)
     actions, retired = verified_actions(state, day, messages,school_actions=explicit,placements=placements)
-    if not (actions or pupil_questions or pupil_scopes or teacher_scopes or sequence_questions):return raw
     lessons = lessons_for_day(state, day)
+    replacements, replacement_questions, replacement_scopes = _teacher_replacements(state, day, lessons, messages)
+    actions.extend(row for row in replacements.values() if row is not None)
+    if not (actions or pupil_questions or pupil_scopes or teacher_scopes or sequence_questions or replacement_scopes):return raw
     sources = sources_for(lessons)
     subjects = {row['id']:row for row in state['subjects']}
     joins = [row for row in actions if row['type']=='join_lessons']
@@ -399,6 +462,8 @@ def ground_reply(raw, state, day, messages):
     def replaced(row):
         if not isinstance(row, dict):return False
         kind = row.get('type')
+        if kind == 'replace_teacher' and isinstance(row.get('lessonId'), str):
+            return row['lessonId'] in replacements
         if kind=='join_lessons' and isinstance(row.get('lessonIds'), list):
             return any(ident in joined_ids or ident in cancelled_ids for ident in row['lessonIds'] if isinstance(ident, str))
         if kind in ('pin_lesson', 'cancel_lesson') and isinstance(row.get('lessonId'), str):
@@ -431,6 +496,11 @@ def ground_reply(raw, state, day, messages):
         if not isinstance(value, str):return False
         text = _normalize(value)
         refs = mentioned_entities(state, text)['classes']
+        if replacement_scopes and re.search(r'явн\w*\s+просьб|назовите\s+уроки\s+и\s+преподавател|уточн\w*[^.]{0,80}(?:номер|какие|конкретн\w*)[^.]{0,25}урок', text):
+            mentioned_subjects = _subject_mentions(state, text)
+            if any((not refs or c in refs) and (not mentioned_subjects or s in mentioned_subjects)
+                   for c, s in replacement_scopes):
+                return True
         relevant_joint = any(refs <= classes for classes in joint_classes) if refs else bool(joint_classes) and _ROV.search(text)
         if re.search(r'вместим|вмеща|кабинет\w*\s+занят|нов\w*\s+групп|учебн\w*\s+план',text):return False
         if (learners or pupil_questions) and _INDIVIDUAL.search(text) and (pupil_questions or re.search(r'отмен|нет|не\s+поддерж|не\s+найд|нельзя',text)):
@@ -454,7 +524,7 @@ def ground_reply(raw, state, day, messages):
     result['actions'].extend(row for row in actions if row not in result['actions'])
     for key in ('questions','unsupported'):
         result[key] = [text for text in raw[key] if not superseded(text)]
-    result['questions'].extend(q for q in [*pupil_questions,*sequence_questions.values()] if q not in result['questions'])
+    result['questions'].extend(q for q in [*pupil_questions,*sequence_questions.values(),*replacement_questions] if q not in result['questions'])
     if (result['questions']!=raw['questions'] or result['unsupported']!=raw['unsupported']
             or any(row not in raw['actions'] for row in actions)):
         teachers={t['id']:t['name'] for t in state['teachers']}

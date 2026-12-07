@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 
 editing_week = ContextVar('schedule_cycle_week', default=1)
+DATED_DATA = ('days', 'dayBases', 'assistantConditions', 'dayRequirements', 'dayNotices', 'externalDays', 'dayVariants')
 
 
 def version(state, day):
@@ -51,21 +52,32 @@ def activity_rows(state, day=None):
 
 
 def project(state, selected=None):
-    result = deepcopy(state)
     selected = selected or editing_week.get()
+    lessons = state.get('rotationWeeks', {}).get(str(selected), state['baseLessons'])
+    result = {**state, 'baseLessons': lessons}
+    # Keep the projected grid independent of the stored cycle. One edit must
+    # not mutate the source week while building the next state or undo entry.
+    result = deepcopy(result)
     if result.get('rotationWeeks'):
-        result['baseLessons'] = deepcopy(result['rotationWeeks'].get(str(selected), result['baseLessons']))
+        result['baseLessons'] = deepcopy(result['baseLessons'])
     return result
 
 
 def merge(original, work, selected=None):
-    result = deepcopy(work)
-    if original.get('rotationWeeks'):
-        selected = selected or editing_week.get()
-        result['rotationWeeks'] = deepcopy(original['rotationWeeks'])
-        result['rotationWeeks'][str(selected)] = deepcopy(work['baseLessons'])
-        result['baseLessons'] = deepcopy(result['rotationWeeks']['1'])
-    return result
+    if not original.get('rotationWeeks'):
+        return work
+    selected = selected or editing_week.get()
+    weeks = {**original['rotationWeeks'], str(selected): work['baseLessons']}
+    return {**work, 'rotationWeeks': weeks, 'baseLessons': weeks['1']}
+
+
+def validation_week(state, lessons):
+    """A temporary view of one permanent grid. The validator reads its rows."""
+    excluded = set(DATED_DATA) | {'annualDraft', 'baseVersions', 'rotationWeeks', 'journal', 'absences'}
+    school = {k: v for k, v in state['school'].items() if k != 'rotation'}
+    return {**{k: v for k, v in state.items() if k not in excluded},
+            **{key: {} for key in DATED_DATA}, 'school': school, 'baseLessons': lessons,
+            'journal': [], 'absences': []}
 
 
 def validate(state):
@@ -89,16 +101,9 @@ def validate(state):
     for key, lessons in variants.items():
         if not isinstance(lessons, list) or len(lessons) > 10000:
             raise ValueError('Не удалось прочитать неделю цикла.')
-        candidate = deepcopy(state)
-        candidate.pop('rotationWeeks', None)
-        candidate.pop('baseVersions', None)
-        candidate.pop('annualDraft', None)
-        candidate['school'].pop('rotation', None)
-        candidate['baseLessons'] = deepcopy(lessons)
-        candidate['days'] = {}; candidate['dayBases'] = {};candidate['assistantConditions'] = {}
-        candidate['dayRequirements'] = {}
+        candidate = validation_week(state, lessons)
         # Recurrence validation is done once against the real cycle below.
-        candidate['externalActivities'] = [];candidate['externalDays'] = {}
+        candidate['externalActivities'] = []
         validate_state(candidate)
 
 

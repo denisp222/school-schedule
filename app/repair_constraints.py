@@ -17,14 +17,14 @@ def _seed_solution(model,response):
     for i,value in enumerate(response.solution):model.add_hint(model.get_int_var_from_proto_index(i),value)
 
 
-def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, excluded=(),allow_room_changes=None,conditions=(),_seconds=None,_incumbent=None,_primary_bound=None,_placements=None,_limits=None,_allow_drop=False):
+def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, excluded=(),allow_room_changes=None,conditions=(),_seconds=None,_incumbent=None,_primary_bound=None,_placements=None,_limits=None,_allow_drop=False,_loss_cap=None):
     from .solver_process import isolated,calculate
     if isolated():
         solver_state={k:v for k,v in state.items() if k not in ('dayVariants','annualDraft','journal','importNotes','students')}
         solver_state['students']=[]
-        return calculate('day',dict(state=solver_state,day=day,variant=variant,teacher_ids=sorted(teacher_ids),baseline=baseline,hint=hint,excluded=excluded,allow_room_changes=allow_room_changes,conditions=conditions,_seconds=_seconds,_incumbent=_incumbent,_primary_bound=_primary_bound,_placements=_placements,_limits=_limits,_allow_drop=_allow_drop))
+        return calculate('day',dict(state=solver_state,day=day,variant=variant,teacher_ids=sorted(teacher_ids),baseline=baseline,hint=hint,excluded=excluded,allow_room_changes=allow_room_changes,conditions=conditions,_seconds=_seconds,_incumbent=_incumbent,_primary_bound=_primary_bound,_placements=_placements,_limits=_limits,_allow_drop=_allow_drop,_loss_cap=_loss_cap))
     if allow_room_changes is None:
-        args=dict(state=state,day=day,variant=variant,teacher_ids=teacher_ids,baseline=baseline,excluded=excluded,conditions=conditions,_allow_drop=_allow_drop)
+        args=dict(state=state,day=day,variant=variant,teacher_ids=teacher_ids,baseline=baseline,excluded=excluded,conditions=conditions,_allow_drop=_allow_drop,_loss_cap=_loss_cap)
         if _limits:
             improvement=_limits.get('improvement')
             bound=solve_day(**args,hint=hint,allow_room_changes='relaxed',_seconds=.35 if improvement else .5,_limits=_limits)
@@ -165,7 +165,8 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
             hint_period=unit_hint['period'] if unit_hint else None
             blocked=displaced(unit,old['period']) or any(teacher_blocked(t,old['period']) for t in unit['teacherIds'])
             pair_blocked=any((c,unit['subjectId'],t) in blocked_pairs for c in unit['classIds'] for t in unit['teacherIds'])
-            cancellation=model.new_bool_var(f'cancel{n}') if ((blocked or pair_blocked or _allow_drop) and old['id'] not in pins and old['id'] not in replacements and old['id'] not in sequence_ids
+            optional_drop = _allow_drop and not old.get('locked')
+            cancellation=model.new_bool_var(f'cancel{n}') if ((blocked or pair_blocked or optional_drop) and old['id'] not in pins and old['id'] not in replacements and old['id'] not in sequence_ids
                 or cancelled_for_absence(state,old,day)) else None
             if cancellation is not None:loss.append(cancellation*len(unit['teacherIds']))
             for c in unit['classIds']:
@@ -274,6 +275,8 @@ def solve_day(state, day, variant=0, teacher_ids=(), baseline=None, hint=None, e
     primary=sum(pupil_gaps)*gap_weight+sum(loss)*loss_weight+sum(younger_late)*late_weight+sum(moved)
     if _allow_drop:
         primary=sum(loss)*(len(pupil_gaps)+1)*loss_weight+sum(pupil_gaps)*loss_weight+sum(younger_late)*late_weight+sum(moved)
+    if _loss_cap is not None:
+        model.add(sum(loss) <= _loss_cap)
     seek_alternative=bool(_limits and allow_room_changes=='relaxed')
     if not seek_alternative:model.minimize(primary)
     if _limits:

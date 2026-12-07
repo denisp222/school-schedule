@@ -118,7 +118,7 @@ async function stopVoiceCapture(transcribe=false) {
     S.ai.text=[prefix,finalText].filter(Boolean).join('\n');
     if(wasFormatted) {voice.undoText=rawText;voice.formattedText=S.ai.text;}
     if(S.ai.text.length>4000) {voice.error='Сократите сообщение до 4000 символов перед отправкой.';voice.warning=true;}
-    localStorage.setItem('assistant-draft',JSON.stringify({date:S.ai.date,text:S.ai.text}));
+    rememberAssistantText();
   } catch(error) {if(generation===voice.generation)voice.error=error.message;}
   finally {if(generation===voice.generation) {voice.state='idle';if(S.page==='assistant') {render();document.querySelector('#assistant-message')?.focus({preventScroll:true});}}}
 }
@@ -129,7 +129,8 @@ document.addEventListener('click',e=>{
   if(action==='voice-cancel')stopVoiceCapture(false);
   if(action==='voice-undo' && voice.undoText!==null && S.ai.text===voice.formattedText) {
     S.ai.text=voice.undoText;voice.undoText=null;
-    localStorage.setItem('assistant-draft',JSON.stringify({date:S.ai.date,text:S.ai.text}));render();
+    rememberAssistantText();
+    render();
   }
 });
 document.addEventListener('input',e=>{if(e.target.id==='assistant-message') {

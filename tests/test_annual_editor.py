@@ -167,3 +167,89 @@ def test_cycle_wide_move_is_atomic_if_a_room_is_occupied_in_one_week(tmp_path,mo
         lesson=next(l for l in rows if l['id']=='algebra-0')
         assert (lesson['day'],lesson['period'])==(4,3)
     assert store.read()['state']['baseLessons']==state['baseLessons']
+
+
+def test_plan_can_allocate_and_place_hours_above_old_weekly_target(tmp_path, monkeypatch):
+    state = school()
+    state['teachers'][1]['weeklyTarget'] = 1
+    client, store = client_for(tmp_path, monkeypatch, state)
+    draft = post(client, 'start', {'revision':1}, week=2)
+    proposal = post(client, 'assignments/preview', {
+        'revision':draft['revision'], 'classId':'fifth', 'subjectId':'algebra',
+        'assignments':[{'teacherId':'first','hours':4}],
+    }, week=2)
+    changed = post(client, 'assignments/apply', {
+        'revision':draft['revision'], 'previewId':proposal['previewId'],
+    }, week=2)
+    plan = proposal['assignments'][0]['id']
+    available = client.get('/api/annual/slots', params={'planId':plan},
+                           headers={'X-Schedule-Cycle-Week':'2'}).json()['slots']
+    assert available
+    slot = available[0]
+    edited = post(client, 'move', {
+        'revision':changed['revision'], 'planId':plan, 'targetDate':f'2026-12-{7+slot["day"]:02d}',
+        'period':slot['period'], 'roomIds':slot['roomIds'], 'withOptions':True,
+    }, week=2)
+    rows = (edited.get('state') or post(client,'move/apply',{
+        'revision':changed['revision'],'previewId':edited['variants'][0]['id']},week=2)['state'])['baseLessons']
+    assert sum(row['teacherIds']==['first'] for row in rows) == 2
+    assert next(t for t in store.read()['state']['teachers'] if t['id']=='first')['weeklyTarget'] == 1
+
+
+def test_occupied_base_slot_previews_rearrangements_and_applies_only_selected_week(tmp_path, monkeypatch):
+    state = school()
+    client, store = client_for(tmp_path, monkeypatch, state)
+    draft = post(client, 'start', {'revision':1}, week=4)
+    result = post(client, 'move', {
+        'revision':draft['revision'], 'lessonId':'algebra-2', 'targetDate':'2026-12-09',
+        'period':1, 'withOptions':True,
+    }, week=4)
+    assert 1 <= len(result['variants']) <= 3
+    assert result['variants'][0]['weeks'][0]['newGaps'] == 0
+    assert store.read()['revision'] == draft['revision']
+    selected = result['variants'][0]
+    saved = post(client, 'move/apply', {'revision':draft['revision'],'previewId':selected['id']}, week=4)
+    projected = saved['state']['baseLessons']
+    assert next(row for row in projected if row['id']=='algebra-2')['period']==1
+    assert next(row for row in projected if row['id']=='reading-2')['period']==2
+    assert len(projected)==len(state['baseLessons'])
+    assert saved['state']['rotationWeeks']['1']==state['rotationWeeks']['1']
+    assert store.read()['state']['baseLessons']==state['baseLessons']
+
+
+def test_base_assistant_reviews_teacher_changes_and_stages_only_on_confirmation(tmp_path, monkeypatch):
+    state = school()
+    client, store = client_for(tmp_path, monkeypatch, state)
+    interpreted = post(client, 'assistant', {
+        'revision':1, 'week':4, 'message':'Алгебру в 5а будет вести Учитель Б.Б.',
+    })
+    assert interpreted['mode']=='annual' and interpreted['baseWeek']==4
+    assert not interpreted['questions']
+    assert len(interpreted['variants'][0]['weeks'])==4
+    assert not store.read()['state'].get('annualDraft')
+    saved = post(client, 'assistant/apply', {
+        'revision':1, 'previewId':interpreted['variants'][0]['id'],
+    })
+    assert all(l['teacherIds']==['second'] for l in saved['state']['baseLessons'] if l['subjectId']=='algebra')
+    project = store.read()['state']
+    assert project['baseLessons']==state['baseLessons']
+    assert 'annualDraft' in project
+    history = client.get('/api/assistant/conversations/'+interpreted['threadId']).json()
+    assert history['turns'][0]['status']=='applied'
+    assert history['turns'][0]['response']['mode']=='annual'
+
+
+def test_base_assistant_preserves_all_requested_places_in_a_combined_edit(tmp_path, monkeypatch):
+    from app import annual_assistant
+    proposal = annual_assistant.Reply(reply='Переставим два урока.',questions=[],operations=[
+        annual_assistant.Move(type='move',lessonId='algebra-2',day=2,period=1),
+        annual_assistant.Move(type='move',lessonId='reading-2',day=2,period=2),
+    ])
+    monkeypatch.setattr(annual_assistant,'_interpret',lambda *_:proposal)
+    client,store = client_for(tmp_path,monkeypatch,school())
+    reviewed = post(client,'assistant',{'revision':1,'week':4,'message':'Поменять два урока местами.'})
+    variant = reviewed['variants'][0]
+    saved = post(client,'assistant/apply',{'revision':1,'previewId':variant['id']})
+    rows = {r['id']:r for r in saved['state']['baseLessons']}
+    assert rows['algebra-2']['period']==1 and rows['reading-2']['period']==2
+    assert store.read()['state']['rotationWeeks']['4']!=saved['state']['rotationWeeks']['4']

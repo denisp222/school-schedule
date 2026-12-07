@@ -35,14 +35,19 @@ def _build_week(state, *, local, seconds):
     affected_teachers = {t for p in incomplete for t in p['teacherIds']}
     rule=eighth_exception(state)
     periods = min(8 if rule else 7,len(state['school']['bells']))
-    totals = Counter()
-    for plan in state['plan']:
-        for teacher in plan['teacherIds']:
-            totals[teacher] += plan['hours']
     problems = []
+    totals = Counter()
+    unconfirmed = set()
+    for plan in state['plan']:
+        for teacher_id in plan['teacherIds']:
+            totals[teacher_id] += plan['hours']
+            if not plan.get('confirmed'):
+                unconfirmed.add(teacher_id)
     for teacher in state['teachers']:
-        if teacher.get('weeklyTarget') is not None and totals[teacher['id']] != teacher['weeklyTarget']:
-            problems.append(f"{teacher['name']}: в плане {totals[teacher['id']]} ч, норма {teacher['weeklyTarget']} ч.")
+        teacher_id = teacher['id']
+        target = teacher.get('weeklyTarget')
+        if teacher_id in unconfirmed and target is not None and totals[teacher_id] != target:
+            problems.append(f"{teacher['name']}: подтвердите {totals[teacher_id]} ч в учебном плане при справочной норме {target} ч.")
     if not state['plan']:
         problems.append('Сначала заполните учебный план.')
     for cls in state['classes']:

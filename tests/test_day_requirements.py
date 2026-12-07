@@ -50,6 +50,30 @@ def decoded(state):
     return ai_planner.validate_interpretation(verified,state,DAY,'\n'.join(request))[0],request
 
 
+def test_named_class_subject_and_teacher_resolve_all_its_lessons_on_the_date():
+    state = school()
+    original = next(row for row in state['baseLessons'] if row['id']=='seventh-algebra')
+    state['baseLessons'].extend([
+        {**original,'id':'second-algebra','period':3},
+        {**original,'id':'different-day','day':2},
+    ])
+    other = next(row for row in state['teachers'] if row['id']=='other')
+    other['subjectIds'].append('algebra')
+    state['days'][DAY] = [row for row in lessons_for_day(state,DAY) if row['id']!='second-algebra']
+    raw = {'date':DAY,'reply':'Уточните.','actions':[],'unsupported':[],
+           'questions':['Разовая замена требует явной просьбы. Назовите уроки и преподавателя.']}
+    request = 'Алгебру в 7д будет вести Чертова А.П.'
+    grounded = ground_reply(raw,state,DAY,[request])
+    parsed,_ = ai_planner.validate_interpretation(grounded,state,DAY,request)
+    assert not parsed['questions']
+    assert {r['lessonId']:r['teacherId'] for r in parsed['actions']} == {
+        'seventh-algebra':'other','second-algebra':'other'}
+    planned = ai_planner.prepared_state(state,DAY,parsed['actions'])
+    assert {r['id'] for r in planned['days'][DAY] if r['teacherIds']==['other']} >= {
+        'seventh-algebra','second-algebra'}
+    assert next(r for r in planned['baseLessons'] if r['id']=='different-day')['teacherIds']==['early']
+
+
 def post(client,path,data):
     result=client.post('/api'+path,json=data)
     assert result.status_code==200,result.text

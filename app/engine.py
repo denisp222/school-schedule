@@ -933,8 +933,7 @@ def fill_missing_hours(state: dict, *, apply: bool = False) -> dict:
             for key in sorted(grid_by_day, key=lambda k: (len(grid_by_day[k].lessons), k)):
                 g = grid_by_day[key]
                 week_rows = [l for grid in grid_by_day.values() for l in grid.lessons.values()]
-                if any((t.get('weeklyTarget') is not None and sum(t['id'] in l['teacherIds'] for l in week_rows) >= t['weeklyTarget']) or
-                       len({l['day'] for l in week_rows if t['id'] in l['teacherIds']} | {g.weekday}) > t.get('maxDays',5)
+                if any(len({l['day'] for l in week_rows if t['id'] in l['teacherIds']} | {g.weekday}) > t.get('maxDays',5)
                        for t in work['teachers'] if t['id'] in lesson['teacherIds']):
                     continue
                 slot = _target_day_slot(work, lesson, key, g)

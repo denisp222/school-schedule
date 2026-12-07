@@ -702,6 +702,8 @@ def _guard_change(state: dict, before: list[dict], after: list[dict], day: str, 
         old_rows = [l for l in old_week if tid in l["teacherIds"] and not l.get('classHour')]
         new_rows = [l for l in new_week if tid in l["teacherIds"] and not l.get('classHour')]
         cap = teacher.get("weeklyTarget")
+        if scope == 'base' and cap is not None:
+            cap = max(cap, sum(p['hours'] for p in state['plan'] if tid in p['teacherIds']))
         if cap is not None and len(new_rows) > max(cap, len(old_rows)):
             raise ValueError(teacher["name"] + ": превышена недельная нагрузка.")
         if len({l["day"] for l in new_rows}) > max(teacher.get("maxDays", 5), len({l["day"] for l in old_rows})):
@@ -1420,7 +1422,7 @@ from .academic import router as academic_router
 app.include_router(academic_router)
 from .chronograph_import import router as chronograph_router
 app.include_router(chronograph_router)
-from . import annual_advisor
+from . import annual_advisor, annual_assistant
 app.include_router(annual_router)
 from .update_api import router as update_router
 app.include_router(update_router)

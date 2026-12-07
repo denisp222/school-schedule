@@ -57,7 +57,7 @@ def consecutive_lessons(rows):
 
 def lesson_references(rows):
     return {ident for row in rows for ident in (row['lessonIds'] if row['type']=='consecutive_lessons'
-                                                else [row['lessonId']] if row['type']=='pin_lesson' else [])}
+                                                else [row['lessonId']] if row['type'] in ('pin_lesson','replace_teacher') else [])}
 
 
 def outgoing_lessons(state,day):
@@ -66,7 +66,7 @@ def outgoing_lessons(state,day):
 
 
 def recover_requested_lessons(state,day,actions,current):
-    """An explicit placement can bring back the exact lesson from this day."""
+    """An explicit placement or replacement can bring back this day's lesson."""
     from .model import base_for_day
 
     available=lesson_references(actions)

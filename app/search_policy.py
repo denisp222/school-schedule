@@ -3,7 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 
-POLICY_VERSION=7
+POLICY_VERSION=8
 
 
 def canonical_state(state,*,clone=True):
@@ -41,8 +41,8 @@ def configure(solver,work,seed=7):
 def fingerprint(state,day,actions):
     from .day_conditions import outgoing_lessons
 
-    work=canonical_state(state)
-    for field in ('journal','students','importNotes','dayVariants','dayRequirements'):work.pop(field,None)
+    excluded={'journal','students','importNotes','dayVariants','dayRequirements','annualDraft'}
+    work=canonical_state({key:value for key,value in state.items() if key not in excluded})
     work['absences']=sorted([{k:v for k,v in row.items() if k not in ('id','reason')}
                               for row in work.get('absences',[])],key=lambda row:json.dumps(row,sort_keys=True))
     encoded=json.dumps([POLICY_VERSION,work,day,sorted(outgoing_lessons(state,day)),canonical_actions(actions)],

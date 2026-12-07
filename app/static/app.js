@@ -1045,6 +1045,9 @@ async function runRepair() {
 async function withScheduleCalculation(title, calculate) {
   const dialog = $('#schedule-calculation');
   $('#schedule-calculation-title').textContent = title;
+  $('#schedule-calculation-description').textContent = /^(Сохраняем|Снимаем)/.test(title)
+    ? 'Подождите завершения сохранения.'
+    : 'Расчёт может занять несколько секунд.';
   dialog.showModal();
   try {
     return await calculate();
@@ -1776,12 +1779,19 @@ async function submitEntity(form, kind, existing) {
   if (['teachers','classes','rooms'].includes(kind)) record.unavailable = formChecked('unavailable').map(v => {const [day,period]=v.split(':').map(Number);return {day,period}});
   if (kind === 'teachers') record.maxDays = Number(data.get('maxDays'));
   if (kind === 'plan') record.doubleLessons = data.has('doubleLessons');
-  const result = await api(`/entity/${kind}`, { revision: S.revision, record });
-  S.data = result.state;
-  S.revision = result.revision;
-  await loadDay();
-  closeSheet();
-  render();
+  const save = async () => {
+    const result = await api(`/entity/${kind}`, { revision: S.revision, record });
+    S.data = result.state;
+    S.revision = result.revision;
+    if (S.page === 'day') await loadDay();
+    closeSheet();
+    render();
+  };
+  if (S.workspace === 'draft') {
+    await withScheduleCalculation(kind === 'plan' ? 'Сохраняем учебный план' : 'Сохраняем запись', save);
+  } else {
+    await save();
+  }
   toast('Сохранено.');
 }
 
@@ -2812,7 +2822,7 @@ document.addEventListener('drop', async (event) => {
       const field={teachers:'teacherIds',classes:'classIds',rooms:'roomIds'}[cell.dataset.rowKind];
       const source=S.data.baseLessons.find(l=>l.id===sourceId);
       if(!source || !field || !source[field].includes(cell.dataset.row)){clearDropTargets();S.dragLesson=null;toast('Выберите клетку этого класса, учителя или кабинета.','error');return;}
-      try {const r=await api('/annual/move',{revision:S.revision,lessonId:sourceId,targetId:cell.dataset.lesson||null,targetDate:cell.dataset.date,period:Number(cell.dataset.period)});S.data=r.state;S.revision=r.revision;await loadDay();render();toast('Урок перенесён в черновике.');}
+      try {await saveAnnualMove({lessonId:sourceId,targetDate:cell.dataset.date,period:Number(cell.dataset.period)});}
       catch(error){toast(error.message,'error');}
       finally {clearDropTargets();S.dragLesson=null;S.suppressClickUntil=Date.now()+900;}
       return;

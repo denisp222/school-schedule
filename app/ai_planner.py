@@ -178,7 +178,7 @@ SYSTEM = '''Ты помощник завуча. Ты ТОЛЬКО перевод
 {"type":"consecutive_lessons","lessonIds":["id1","id2"]} провести указанные уроки одного класса у одного учителя подряд. Предметы могут отличаться. Используй уроки выбранного дня и не угадывай их номера: время подберёт алгоритм. Если нужного предмета в этот день нет, сообщи, какие подходящие уроки есть.
 {"type":"room_unavailable","roomId":"id","first":1,"last":8} кабинет недоступен.
 {"type":"cancel_lesson","lessonId":"id"} отменить конкретный урок ТОЛЬКО по явному указанию пользователя.
-{"type":"replace_teacher","lessonId":"id","originalTeacherId":"id","teacherId":"id"} разовая замена по явной просьбе. Предмет и класс прежние. Новый учитель должен вести этот предмет по subjectIds. Укажи конкретные уроки выбранной даты, по одному действию на урок. Если названы несколько возможных учителей, уточни, кого согласовать. Отсутствие учителя само по себе не разрешает замену. Перед расчётом приложение отдельно попросит разрешение.
+{"type":"replace_teacher","lessonId":"id","originalTeacherId":"id","teacherId":"id"} разовая замена по просьбе. Предмет и класс прежние. Новый учитель должен вести этот предмет по subjectIds. «Русский язык в 5е будет вести Иванова» означает ВСЕ уроки русского языка 5е выбранной даты, по одному действию на каждый, без уточнения номеров. Если номер назван, меняется только он. Несколько таких назначений в одном сообщении обработай вместе. Отсутствие само по себе не разрешает замену.
 {"type":"cancel_individual","learnerId":"id"} отменить ВСЕ индивидуальные занятия этого ученика на selectedDate, включая восьмой урок. Используй individualLearners и externalActivities; обычные уроки его класса не отменяй. Если в классе несколько индивидуальных учеников и не указан номер, спроси, кого именно. Сведения об учащихся в контексте обезличены.
 {"type":"teacher_lesson_window","teacherId":"id","classIds":["id"],"first":1,"last":4,"cancelOtherClasses":false} перенести обычные уроки учителя у указанных классов в диапазон 1–4. Включи все относящиеся к просьбе классы выбранной параллели. cancelOtherClasses=true ТОЛЬКО если пользователь явно попросил отменить все остальные обычные уроки этого учителя. «Снять только девятые классы» — отдельные cancel_lesson по урокам 9-х классов этого учителя. Если учитель уходит после 4-го и недоступен для любых занятий, также добавь teacher_absence на 5–8. Уточнение может заменить прежний диапазон или перечень отмен.
 {"type":"join_lessons","lessonIds":["id1","id2"],"teacherId":"id","period":1,"roomId":null} провести несколько существующих уроков одного предмета совместно у одного из их преподавателей. Указывай все исходные lessonIds. Одна запись classIds может уже включать несколько классов: добавь её ID один раз. Например, урок 8а и 8б в одной записи плюс отдельный урок 9в дают три класса по двум ID. Укажи ID кабинета, если он назван пользователем; roomId=null означает подобрать подходящий кабинет.
@@ -532,9 +532,11 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
                           else f"{aliases[action.learnerId]}: на эту дату нет активных индивидуальных уроков")
         elif isinstance(action,ReplaceTeacher):
             from .substitutions import validate
-            chosen=lessons.get(action.lessonId)
+            from .day_request import TEACHING, _normalize
+            chosen=targets.get(action.lessonId)
             saved=row in saved_conditions
-            if not saved and not re.search(r'замен|подмен|вместо|провед|провест|возьм',request_text.casefold()):
+            if (not saved and not TEACHING.search(_normalize(request_text)) and
+                    not re.search(r'замен|подмен|вместо|провед|провест|возьм',request_text.casefold())):
                 raise AssistantError('Разовая замена требует явной просьбы. Назовите уроки и преподавателя.')
             if not saved and chosen and chosen['teacherIds']!=[action.originalTeacherId]:
                 raise AssistantError('Исходный преподаватель не совпадает с расписанием.')
@@ -882,7 +884,28 @@ def comparable(results, limit=3):
             and r['stats']['moved']<=_move_limit(best[3])][:limit]
 
 
-def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False):
+def _wider_period_search(work, day, actions, before, accept, *, hint=None, attempts=2, allow_drop=False, loss_cap=None):
+    from .repair_constraints import solve_day
+
+    examined = []
+    shared = dict(state=work, day=day, baseline=before, conditions=actions, _allow_drop=allow_drop)
+    for seed in range(attempts):
+        bound = solve_day(**shared, variant=seed, hint=hint, excluded=examined, allow_room_changes='relaxed',
+                          _seconds=2.5)
+        if bound is None:
+            continue
+        layout = bound['placements']
+        examined.append([{'id': r['lessonId'], 'period': r['period'], 'teacherIds': r['teacherIds']}
+                         for r in layout if r['period'] is not None])
+        if loss_cap is not None and bound['lostHours'] > loss_cap:
+            continue
+        placed = solve_day(**shared, variant=seed, hint=hint, allow_room_changes=True,
+                           _placements=layout, _seconds=1.2, _loss_cap=loss_cap)
+        if accept(placed) and not allow_drop:
+            hint = placed['after']
+
+
+def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False, close_gaps=False):
     from .repair_constraints import solve_day
     from .engine import repair_day
     from .solver_process import DaySolverUnavailable
@@ -912,6 +935,19 @@ def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False):
         if quick:
             accept(solve_day(work,day,baseline=before,conditions=actions,
                              allow_room_changes=True,_seconds=.5,_allow_drop=True))
+        elif close_gaps:
+            from .model import absence_periods
+            all_periods = set(range(1, min(8, len(work['school']['bells'])) + 1))
+            gone = {t['id'] for t in work['teachers'] if all_periods <= set(absence_periods(work,t['id'],day))}
+            unavoidable = sum(t in gone for l in lessons_for_day(work,day) for t in l['teacherIds'])
+            _wider_period_search(work,day,actions,before,accept,attempts=4,allow_drop=True,
+                                 loss_cap=unavoidable+6)
+            ordered=sorted(found,key=lambda r:(quality_key(r['stats']),_schedule_key(r)))
+            if not ordered:
+                return []
+            best=ordered[0]['stats']
+            return [r for r in ordered if r['stats']['lostHours']<=best['lostHours']+1
+                    and r['stats']['moved']<=_move_limit(best['moved'])][:limit]
         else:
             accept(solve_day(work,day,baseline=before,conditions=actions,_allow_drop=True))
         return found
@@ -937,6 +973,11 @@ def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False):
         if primary_bound is not None:
             main_final_bound=quality_key(main['stats'])[:4]
             proof=deepcopy(main['search'])
+    strict = not any(row['type']=='allow_class_gaps' for row in actions)
+    if strict and limit > 1 and (not found or
+            primary_bound is None and min(r['stats']['moved'] for r in found) >= 25):
+        hint = min(found,key=lambda r:quality_key(r['stats']))['after'] if found else None
+        _wider_period_search(work,day,actions,before,accept,hint=hint)
     misses=0
     for index in range(1,2*limit):
         ordered=comparable(found,limit)
@@ -1072,11 +1113,18 @@ def variants(state,day,actions):
         except AssistantError:
             if manual:raise
             break
+        if not results and options is strict and not manual:
+            try:results=_variants(state,day,strict,allow_drop=True,close_gaps=True)
+            except AssistantError:pass
+            if results:
+                for result in results:
+                    result['warnings'].insert(0,'Вариант без окон. Проверьте список отмен перед сохранением.')
         if results:
             if options is fallback:
                 for result in results:
-                    result['title']='Резервный вариант с окнами'
-                    result['warnings'].insert(0,'Резервный вариант с окнами. Проверьте их перед применением.')
+                    if result['stats']['classGapsAfter']:
+                        result['title']='Резервный вариант с окнами'
+                        result['warnings'].insert(0,'Резервный вариант с окнами. Проверьте их перед применением.')
             _variant_cache[key]=results
             return results
     if manual:return []

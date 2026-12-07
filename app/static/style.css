@@ -1257,7 +1257,9 @@ dialog::backdrop {
 @media(max-width:1100px) {.assistant-layout {grid-template-columns:180px minmax(0,1fr);gap:20px;} }
 @media(max-width:760px) {.assistant-layout {grid-template-columns:1fr;} .conversation-sidebar {position:static;max-height:230px;border-right:0;border-bottom:1px solid var(--line);padding-right:0;} }
 .assistant-page .page-head h1 { font-size: 32px; }
-.assistant-date { max-width: 230px; margin-bottom: 20px; }
+.assistant-scope { display: flex; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 20px; }
+.assistant-scope > .field { width: 178px; max-width: 100%; }
+.assistant-base-hint { color: var(--muted); margin: 0 0 20px; }
 .assistant-note { color: var(--ink-2); max-width: 75ch; font-size: 13px; line-height: 1.55; }
 .assistant-request-status:not(:empty) { margin-top: 14px; }
 .class-hour-classes { display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px; }

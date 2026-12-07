@@ -43,7 +43,7 @@ class AssistantHistory:
     def finish(self,turn,response=None,error='',status='understood'):
         # Only interpreted school conditions and human-readable text. No key,
         # HTTP headers, provider diagnostics, or full school prompt are saved.
-        allowed=('date','reply','questions','unsupported','actions','labels','model')
+        allowed=('date','reply','questions','unsupported','actions','labels','model','mode','baseWeek')
         payload=redact({k:response[k] for k in allowed if k in response}) if response else None
         if payload is not None and isinstance(program:=response.get('program'),dict):
             payload['program']=redact({k:program[k] for k in ('labels','links','applied','insight') if k in program})

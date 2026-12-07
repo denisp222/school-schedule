@@ -14,7 +14,15 @@ async function ensureAssistantStatus() {
     a.status=await api('/assistant/settings');
     if(!a.draftRestored) {
       a.draftRestored=true;
-      try {const draft=JSON.parse(localStorage.getItem('assistant-draft') || 'null');if(draft?.date && draft?.text && !isWeekend(draft.date)) {a.date=draft.date;a.text=draft.text;}}catch(error){}
+      try {
+        const draft=JSON.parse(localStorage.getItem('assistant-draft') || 'null');
+        if(draft?.text && (draft.mode==='annual' || draft.date && !isWeekend(draft.date))) {
+          a.text=draft.text;
+          a.date=draft.date || S.date;
+          a.mode=draft.mode==='annual'?'annual':'day';
+          a.baseWeek=[1,2,3,4].includes(draft.baseWeek)?draft.baseWeek:1;
+        }
+      } catch(error) {}
     }
   }
   catch (error) { a.status = { configured: false }; a.connectionError = error.message; }
@@ -92,19 +100,31 @@ function renderAssistant() {
   if (!a.status) { ensureAssistantStatus(); return `<div class="page">${pageHead('', 'AI-помощник', 'Загружаем подключение…')}</div>`; }
   const ready = a.status.configured;
   const response = a.response;
+  const annual = a.mode === 'annual';
   const needsReview = response?.questions?.length || response?.unsupported?.length;
-  const currentConditions = (S.data.dayRequirements?.[a.date] ?? S.data.assistantConditions?.[a.date] ?? [])
+  const currentConditions = (annual ? [] : (S.data.dayRequirements?.[a.date] ?? S.data.assistantConditions?.[a.date] ?? []))
     .filter(row => !['teacher_absence','allow_class_gaps','place_lesson'].includes(row.type));
   return `<div class="page assistant-page">
     ${pageHead('', 'AI-помощник', 'Помощь по программе, данные школы и изменения расписания.', button('Настройки', 'assistant-settings', 'ghost', 'settings'))}
     <div class="assistant-tools">${button(S.chatHidden?'Показать диалоги':'Скрыть диалоги','chat-toggle','ghost')}</div><div class="assistant-layout ${S.chatHidden?'history-hidden':''}" style="--chat-width:${chatWidth()}px">${assistantHistoryList()}<div class="chat-divider" role="separator" aria-label="Изменить ширину диалогов" aria-orientation="vertical" tabindex="0" aria-valuemin="200" aria-valuemax="440" aria-valuenow="${chatWidth()}"></div><div class="assistant-workspace">
-      <label class="field assistant-date"><span>День изменений</span><input class="input" id="assistant-date" type="date" value="${esc(a.date)}" ${a.pending ? 'disabled' : ''}></label>
+      <div class="assistant-scope">
+        <label class="field"><span>Расписание</span><select class="input" id="assistant-scope" ${a.pending?'disabled':''}>
+          <option value="day" ${annual?'':'selected'}>На дату</option>
+          <option value="annual" ${annual?'selected':''}>Базовое</option>
+        </select></label>
+        ${annual
+          ? (S.data.school.rotation ? `<label class="field"><span>Неделя цикла</span><select class="input" id="assistant-base-week" ${a.pending?'disabled':''}>${[1,2,3,4].map(week=>annualOption(week,week,week===(a.baseWeek||1))).join('')}</select></label>` : '')
+          : `<label class="field"><span>День изменений</span><input class="input" id="assistant-date" type="date" value="${esc(a.date)}" ${a.pending ? 'disabled' : ''}></label>`}
+      </div>
+      ${annual ? '<p class="assistant-base-hint">Постоянные правки сначала сохраняются в редакторе. Дату их введения можно выбрать позже.</p>' : ''}
       ${!ready ? notice('Справка по программе и просмотр нагрузки работают без ключа. Для сложных просьб подключите помощника в настройках.') : ''}
       ${currentConditions.length ? `<div class="assistant-existing"><p>Сохранённые условия этого дня учитываются и при обычном подборе.</p><ul>${currentConditions.map(row => `<li>${esc(assistantConditionLabel(row))}</li>`).join('')}</ul>${button('Снять условия дня', 'assistant-clear-conditions', 'ghost')}</div>` : ''}
       <div class="assistant-conversation" aria-label="Диалог с помощником">
         ${a.messages.map(m => `<article class="assistant-message ${m.role === 'user' ? 'from-user' : ''}"><strong>${m.role === 'user' ? 'Вы' : 'AI-помощник'}</strong><p>${esc(m.text || m.content)}</p></article>`).join('')}
       </div>
-      ${response?.program ? renderProgramResponse(response.program) : ''}${response && !response.program ? `<section class="assistant-understood" aria-labelledby="assistant-understood-title">
+      ${response?.program ? renderProgramResponse(response.program) : ''}
+      ${annual && response ? renderAnnualAssistantResponse(response) : ''}
+      ${response && !response.program && !annual ? `<section class="assistant-understood" aria-labelledby="assistant-understood-title">
         <h2 id="assistant-understood-title">${needsReview?'Нужно уточнить':'Проверьте условия'}</h2>
         ${response.questions.map(s => notice(s, 'warn')).join('')}
         ${response.unsupported.map(s => notice(s, 'warn')).join('')}
@@ -128,7 +148,7 @@ function renderAssistant() {
       </section>` : ''}
       <form id="assistant-request-form" class="assistant-composer">
         <label class="field"><span class="sr-only">${a.messages.length ? 'Уточнение или исправление условий' : 'Ваше сообщение'}</span>
-          <textarea class="input assistant-input" id="assistant-message" name="message" rows="4" maxlength="4000" placeholder="Например: покажи нагрузку учителя; как сохранить копию; учитель может работать только по пятницам; учитель отсутствует на втором уроке." ${a.pending ? 'disabled' : ''}>${esc(a.text)}</textarea>
+          <textarea class="input assistant-input" id="assistant-message" name="message" rows="4" maxlength="4000" placeholder="${annual ? 'Например: покажи уроки 5А в среду. Литературу в 5А будет вести Иванова И.И.' : 'Например: покажи нагрузку учителя; учитель отсутствует на втором уроке.'}" ${a.pending ? 'disabled' : ''}>${esc(a.text)}</textarea>
         </label>
         ${voiceControls()}
       </form>
@@ -144,6 +164,52 @@ function renderAssistant() {
       </details>
     </div></div>
   </div>`;
+}
+
+function renderAnnualAssistantResponse(response) {
+  const questions = (response.questions||[]).map(q=>notice(q,'warn')).join('');
+  const review = response.variants?.length
+    ? button('Посмотреть изменения','assistant-review-base','primary','grid',S.ai.pending?'disabled':'')
+    : '';
+  return questions || review ? `<section class="assistant-understood">${questions}${review}</section>` : '';
+}
+
+function showAssistantBaseReview(response, index = 0) {
+  const variant = response.variants[index];
+  openSheet({
+    title:'Проверьте изменения базового расписания',
+    body:`<div class="form-grid annual-review">
+      ${response.variants.length>1 ? `<div class="variant-strip">${response.variants.map((item,i)=>
+        `<button type="button" class="variant-card ${i===index?'active':''}" aria-pressed="${i===index}" data-ai-base-variant="${i}">${i===0?'Основной вариант':`Вариант ${i+1}`}</button>`).join('')}</div>` : ''}
+      ${variant.assignments.length ? `<ul class="annual-changes">${variant.assignments.map(row=>`<li><strong>${esc(row.name)}</strong>
+        <span class="annual-change-time"><span>${esc(row.before)}</span><b aria-hidden="true">→</b><span>${esc(row.after)}</span></span></li>`).join('')}</ul>` : ''}
+      ${variant.weeks.map(week => `<details class="annual-review-week" ${week.week===response.baseWeek?'open':''}>
+        <summary>${S.data.school.rotation?`Неделя ${week.week}`:'Базовая неделя'} · ${week.changes.length} ${plural(week.changes.length,'изменение','изменения','изменений')}</summary>
+        ${week.newGaps ? notice(`Добавятся окна у учеников · ${week.newGaps}`,'warn') : ''}
+        ${week.missing ? notice(`Осталось расставить · ${week.missing} ч`,'warn') : ''}
+        ${annualChanges(week.changes)}
+      </details>`).join('')}
+    </div>`,
+    foot:button('Закрыть','close-sheet','ghost')+'<button type="submit" class="btn primary">Сохранить в редакторе</button>',
+    submit:async ()=>{
+      const saved = await withScheduleCalculation('Сохраняем базовое расписание',()=>
+        api('/annual/assistant/apply',{revision:response.revision,previewId:variant.id}));
+      S.rotationWeek=response.baseWeek;
+      S.workspace='draft';
+      S.annual=null;
+      S.annualTab='days';
+      const selected=variant.weeks.find(row=>row.week===response.baseWeek);
+      S.baseWeekday=selected?.changes[0]?.after?.day ?? selected?.changes[0]?.before?.day ?? S.baseWeekday;
+      S.ai.response=null;
+      closeSheet();
+      S.page='annual';
+      history.replaceState(null,'','#annual');
+      updateAnnualState(saved);
+      toast('Изменения сохранены в редакторе.');
+    },
+  });
+  $$('#sheet-body [data-ai-base-variant]').forEach(node=>node.addEventListener('click',()=>
+    showAssistantBaseReview(response,Number(node.dataset.aiBaseVariant))));
 }
 
 function assistantReset() {
@@ -172,6 +238,15 @@ async function sendAssistant(form) {
   const message = String(new FormData(form).get('message') || '').trim();
   if (!message) { a.error = 'Напишите, что нужно изменить.'; render(); return; }
   await assistantWork('Помощник разбирает просьбу. Расписание пока не меняется…', async () => {
+    if(a.mode==='annual') {
+      const result=await api('/annual/assistant',{revision:S.revision,message,week:a.baseWeek||1,threadId:a.threadId});
+      a.threadId=result.threadId;
+      a.messages.push({role:'user',content:message},{role:'assistant',content:result.reply});
+      a.text='';a.response=result;a.preview=null;a.replay=null;
+      if(typeof voice!=='undefined') {voice.error='';voice.warning=false;}
+      localStorage.removeItem('assistant-draft');
+      return;
+    }
     const result=await api('/assistant/interpret',{revision:S.revision,date:a.date,message,threadId:a.threadId,programContext:!!(a.response?.program||a.programContext),
       history:a.messages.filter(m=>!m.error && !m.notice).slice(-10).map(({role,content})=>({role,content}))});
     a.threadId=result.threadId;a.programContext=!!result.program;
@@ -187,9 +262,14 @@ async function sendAssistant(form) {
   });
 }
 
+function rememberAssistantText() {
+  const {date,text,mode,baseWeek}=S.ai;
+  localStorage.setItem('assistant-draft',JSON.stringify({date,text,mode,baseWeek}));
+}
+
 document.addEventListener('input',e=>{if(e.target.id==='assistant-message') {
   S.ai.text=e.target.value;
-  localStorage.setItem('assistant-draft',JSON.stringify({date:S.ai.date,text:S.ai.text}));
+  rememberAssistantText();
 }});
 
 async function ensureAssistantHistory() {
@@ -211,6 +291,9 @@ function assistantHistoryList() {
 async function openAssistantThread(id) {
   const a=S.ai;const thread=await api('/assistant/conversations/'+encodeURIComponent(id));
   assistantReset();a.threadId=thread.id;a.date=thread.date;a.historyOpen=false;
+  const annual=[...thread.turns].reverse().find(turn=>turn.response?.mode==='annual');
+  a.mode=annual?'annual':'day';
+  a.baseWeek=annual?.response.baseWeek || 1;
   for(const turn of thread.turns) {
     if(turn.response)a.programContext=!!turn.response.program;
     a.messages.push({role:'user',content:turn.request});
@@ -331,6 +414,19 @@ document.addEventListener('change', e => {
   if(e.target.id==='assistant-provider') {
     S.ai.providerChoice=e.target.value; S.ai.connectionError=''; S.ai.connectionMessage=''; render(); return;
   }
+  if(e.target.id==='assistant-scope') {
+    const mode=e.target.value;
+    assistantReset();
+    S.ai.mode=mode;
+    S.ai.baseWeek=S.rotationWeek||1;
+    render();return;
+  }
+  if(e.target.id==='assistant-base-week') {
+    S.ai.baseWeek=Number(e.target.value);
+    S.ai.response=null;
+    rememberAssistantText();
+    render();return;
+  }
   if (e.target.id !== 'assistant-date') return;
   if (!e.target.value || isWeekend(e.target.value)) { e.target.value = S.ai.date; toast('Выберите будний день.'); return; }
   S.ai.date = e.target.value; assistantReset(); render();
@@ -360,8 +456,9 @@ document.addEventListener('click', async e => {
   if(a.pending && ['assistant-open-thread','assistant-new','assistant-delete-thread'].includes(action))return;
   if(action==='assistant-from-day') {
     if(a.pending) { toast('Дождитесь окончания обработки просьбы.'); return; }
-    if(a.date!==S.date) {
+    if(a.date!==S.date || a.mode==='annual') {
       assistantReset();
+      a.mode='day';
       a.date=S.date;
     }
     await setPage('assistant');
@@ -377,6 +474,10 @@ document.addEventListener('click', async e => {
     ()=>downloadFile('/api/assistant/conversations-export','История AI-помощника.json'),true);
   if(action==='assistant-open-thread') {try{await openAssistantThread(node.dataset.id);}catch(error){toast(error.message,'error');}return;}
   if(action==='assistant-show-preview') {await showSchedulePreview('assistant',a.date,a.preview.variants,a.selected);return;}
+  if(action==='assistant-review-base') {
+    if(!a.pending && a.response?.variants?.length)showAssistantBaseReview(a.response);
+    return;
+  }
   if (action === 'assistant-settings') {
     await setPage('settings'); history.replaceState(null, '', '#settings');
     $('.assistant-settings')?.scrollIntoView({block: 'start'});

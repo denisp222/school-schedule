@@ -5,19 +5,20 @@ from datetime import date
 from uuid import uuid4
 from fastapi import APIRouter
 from .previews import PreviewStore
+from .rotation import DATED_DATA, validation_week
 from .store import Conflict, Store
 
 workspace=ContextVar('schedule_workspace',default='live')
 router=APIRouter(prefix='/api/annual')
 CATALOGS=('teachers','classes','rooms','subjects')
 assignment_previews = PreviewStore(limit=8, ttl=600)
+move_previews = PreviewStore(limit=8, ttl=600)
 
 
 def clean_project(state):
-    result=deepcopy(state)
-    result.pop('annualDraft',None);result.pop('baseVersions',None)
-    for key in ('days','dayBases','assistantConditions','dayRequirements','dayNotices','externalDays','dayVariants'):result[key]={}
-    for key in ('journal','absences'):result[key]=[]
+    excluded=set(DATED_DATA) | {'annualDraft','baseVersions','journal','absences'}
+    result=deepcopy({key:value for key,value in state.items() if key not in excluded})
+    result.update({key:{} for key in DATED_DATA},journal=[],absences=[])
     from .class_hours import fill_leaders,sync_labels
     fill_leaders(result);sync_labels(result)
     return result
@@ -46,14 +47,12 @@ def validate(state):
             if row['start'] in seen:raise ValueError()
             seen.add(row['start'])
             if not isinstance(row['lessons'],list):raise ValueError()
-            old=clean_project(state);old['baseLessons']=deepcopy(row['lessons'])
-            old['plan']=deepcopy(row.get('plan',state['plan']))
-            old.pop('rotationWeeks',None);old['school'].pop('rotation',None)
+            old=validation_week(state,row['lessons'])
+            old['plan']=row.get('plan',state['plan'])
             if row.get('rotation'):
-                old['school']['rotation']=deepcopy(row['rotation'])
-                old['rotationWeeks']=deepcopy(row['rotationWeeks'])
-            old['externalActivities']=deepcopy(row.get('externalActivities',[]))
-            old['externalDays']={}
+                old['school']['rotation']=row['rotation']
+                old['rotationWeeks']=row['rotationWeeks']
+            old['externalActivities']=row.get('externalActivities',[])
             validate_state(old)
         except (KeyError,TypeError,ValueError):raise ValueError('Повреждена редакция базового расписания.') from None
 
@@ -89,19 +88,21 @@ class DraftStore:
 
     def last_saved_at(self):return self.main.last_saved_at()
 
-    def mutate(self,revision,label,fn,*,whole_cycle=False,**kwargs):
+    def mutate(self,revision,label,fn,*,whole_cycle=False,create=False,**kwargs):
         if kwargs:raise ValueError('Это действие недоступно в редакторе базового расписания.')
-        from .model import validate_state
         def change(state):
             draft=state.get('annualDraft')
+            if not draft and create:
+                draft={'id':uuid4().hex,'updated':Store.now(),'state':clean_project(state)}
+                state['annualDraft']=draft
             if not draft:raise ValueError('Черновик больше не найден.')
             from .rotation import project,merge
             work=deepcopy(draft['state']) if whole_cycle else project(draft['state'])
             result=fn(work)
-            draft.setdefault('undo',[]).append(deepcopy(draft['state']))
+            draft.setdefault('undo',[]).append(draft['state'])
             draft['undo']=draft['undo'][-5:];draft['redo']=[]
             changed=work if result is None else result
-            draft['state']=validate_state(changed if whole_cycle else merge(draft['state'],changed))
+            draft['state']=changed if whole_cycle else merge(draft['state'],changed)
             draft['updated']=Store.now()
         saved=self.main.mutate(revision,'Черновик: '+label,change)
         from .rotation import project
@@ -171,10 +172,116 @@ def move(body:dict):
     all_weeks=body.get('allWeeks',False)
     if type(all_weeks) is not bool:
         raise ValueError('Укажите, к каким неделям применить перестановку.')
+    if body.get('withOptions') is True and not body.get('remove'):
+        return preview_move(body, parse_date(target).weekday(), period)
     change=place_through_cycle if all_weeks else placement
     return DraftStore(server.store).mutate(server.require_revision(body),'Правка урока в базовой неделе',
                                           lambda state: change(state,body,parse_date(target).weekday(),period),
                                           whole_cycle=all_weeks)
+
+
+def move_options(state, body, day, period, week, limit=3):
+    from .annual_edit import placement
+    from .annual_repair import new_gaps, rearrangements
+    from .model import diff_lessons
+    from .solver_process import calculate, isolated
+
+    before = state['baseLessons']
+    direct = {**state}
+    try:
+        placement(direct, body, day, period)
+    except ValueError as exc:
+        simple_error = str(exc)
+        direct = None
+    if direct is not None and not body.get('targetId') and not new_gaps(before, direct['baseLessons']):
+        candidates = [direct['baseLessons']]
+    else:
+        arguments = {'state': state, 'body': body, 'day': day, 'period': period, 'week': week, 'limit': limit}
+        candidates = calculate('base-repair', arguments) if isolated() else rearrangements(**arguments)
+        if isinstance(candidates, dict):
+            raise ValueError(candidates['message'])
+        if direct is not None:
+            candidates.append(direct['baseLessons'])
+        if not candidates:
+            raise ValueError('Перестановку с этим местом подобрать не удалось. ' + simple_error)
+
+    result = {}
+    for rows in candidates:
+        changes = diff_lessons(before, rows)
+        fingerprint = tuple(sorted((r['id'], r['day'], r['period'], tuple(r['roomIds'])) for r in rows))
+        result[fingerprint] = {'week': week, 'lessons': rows, 'changes': changes, 'newGaps': new_gaps(before, rows)}
+    return sorted(result.values(), key=lambda row: (row['newGaps'], len(row['changes'])))[:limit]
+
+
+def preview_move(body, day, period):
+    from .annual_edit import _counterpart
+    from .rotation import editing_week
+
+    server = context()
+    revision = server.require_revision(body)
+    draft = DraftStore(server.store)
+    snapshot = draft.read()
+    if snapshot['revision'] != revision:
+        raise Conflict('Расписание изменилось. Откройте редактор урока снова.')
+    state = snapshot['state']
+    selected = editing_week.get() if state.get('rotationWeeks') else 1
+    weeks = {str(selected): state['baseLessons']}
+    if body.get('allWeeks') and state.get('rotationWeeks'):
+        if body.get('planId'):
+            raise ValueError('Для всех недель можно переносить только уже расставленный урок.')
+        weeks = state['rotationWeeks']
+
+    source = next((r for r in state['baseLessons'] if r['id'] == body.get('lessonId')), None)
+    per_week = []
+    for key, rows in sorted(weeks.items()):
+        week = int(key)
+        current = body
+        location = day, period
+        if week != selected and source:
+            here = _counterpart(rows, source)
+            current = {**body, 'lessonId': here['id'], 'targetId': None}
+            if (source['day'], source['period']) == location:
+                location = here['day'], here['period']
+        token = editing_week.set(week)
+        try:
+            per_week.append(move_options({**state, 'baseLessons': rows}, current, *location, week))
+        finally:
+            editing_week.reset(token)
+
+    options = [[rows[min(i, len(rows) - 1)] for rows in per_week] for i in range(max(map(len, per_week)))]
+    if len(options) == 1 and all(len(r['changes']) <= 1 and not r['newGaps'] for r in options[0]):
+        return apply_moves(draft, revision, options[0])
+    return {'revision': revision, 'variants': [
+        {'id': token, 'weeks': [{k: v for k, v in row.items() if k != 'lessons'} for row in option]}
+        for option in options
+        for token in [remember_move(revision, option)]]}
+
+
+def remember_move(revision, option):
+    token = uuid4().hex
+    move_previews[token] = {'revision': revision, 'weeks': option}
+    return token
+
+
+def apply_moves(draft, revision, option):
+    def update(state):
+        if state.get('rotationWeeks'):
+            for entry in option:
+                state['rotationWeeks'][str(entry['week'])] = entry['lessons']
+            state['baseLessons'] = state['rotationWeeks']['1']
+        else:
+            state['baseLessons'] = option[0]['lessons']
+    return draft.mutate(revision, 'Правка урока в базовой неделе', update, whole_cycle=True)
+
+
+@router.post('/move/apply')
+def confirm_move(body: dict):
+    server = context()
+    revision = server.require_revision(body)
+    preview = move_previews.get(body.get('previewId'))
+    if not preview or preview['revision'] != revision:
+        raise Conflict('Вариант устарел. Подберите перестановки ещё раз.')
+    return apply_moves(DraftStore(server.store), revision, preview['weeks'])
 
 
 @router.post('/assignments/preview')
