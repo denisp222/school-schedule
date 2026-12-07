@@ -3,7 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 
-POLICY_VERSION=8
+POLICY_VERSION=9
 
 
 def canonical_state(state,*,clone=True):

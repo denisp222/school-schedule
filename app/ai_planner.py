@@ -884,14 +884,15 @@ def comparable(results, limit=3):
             and r['stats']['moved']<=_move_limit(best[3])][:limit]
 
 
-def _wider_period_search(work, day, actions, before, accept, *, hint=None, attempts=2, allow_drop=False, loss_cap=None):
+def _wider_period_search(work, day, actions, before, accept, *, hint=None, seeds=range(2),
+                         budget=2.5, allow_drop=False, loss_cap=None):
     from .repair_constraints import solve_day
 
     examined = []
     shared = dict(state=work, day=day, baseline=before, conditions=actions, _allow_drop=allow_drop)
-    for seed in range(attempts):
+    for seed in seeds:
         bound = solve_day(**shared, variant=seed, hint=hint, excluded=examined, allow_room_changes='relaxed',
-                          _seconds=2.5)
+                          _seconds=budget)
         if bound is None:
             continue
         layout = bound['placements']
@@ -940,7 +941,7 @@ def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False, cl
             all_periods = set(range(1, min(8, len(work['school']['bells'])) + 1))
             gone = {t['id'] for t in work['teachers'] if all_periods <= set(absence_periods(work,t['id'],day))}
             unavoidable = sum(t in gone for l in lessons_for_day(work,day) for t in l['teacherIds'])
-            _wider_period_search(work,day,actions,before,accept,attempts=4,allow_drop=True,
+            _wider_period_search(work,day,actions,before,accept,seeds=range(4),allow_drop=True,
                                  loss_cap=unavoidable+6)
             ordered=sorted(found,key=lambda r:(quality_key(r['stats']),_schedule_key(r)))
             if not ordered:
@@ -978,6 +979,18 @@ def _variants(state, day, actions, limit=3, *, allow_drop=False, quick=False, cl
             primary_bound is None and min(r['stats']['moved'] for r in found) >= 25):
         hint = min(found,key=lambda r:quality_key(r['stats']))['after'] if found else None
         _wider_period_search(work,day,actions,before,accept,hint=hint)
+    if (strict and limit > 1 and primary_bound is None and
+            any(row['type']=='replace_teacher' for row in actions) and
+            (not found or min(r['stats']['moved'] for r in found) >= max(25,len(before)//3))):
+        # A layout for the same day before applying replacement teachers
+        # preserves more of the original structure than a highly moved seed.
+        original_teachers = [row for row in actions if row['type']!='replace_teacher']
+        try:
+            seed_options = _variants(state,day,original_teachers,limit=1)
+        except (AssistantError,DaySolverUnavailable):
+            seed_options = []
+        hint = seed_options[0]['after'] if seed_options else None
+        _wider_period_search(work,day,actions,before,accept,hint=hint,seeds=(3,),budget=10.)
     misses=0
     for index in range(1,2*limit):
         ordered=comparable(found,limit)
