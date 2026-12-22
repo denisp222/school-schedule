@@ -22,24 +22,31 @@ def save_requirements(state,day,rows):
     return saved
 
 
+def action_scope(row):
+    kind = row.get('type')
+    if not isinstance(kind,str):return None
+    if kind in ('pin_lesson','cancel_lesson'):
+        return ('lesson_position',row['lessonId']) if isinstance(row.get('lessonId'),str) else None
+    if kind=='consecutive_lessons':
+        ids = row.get('lessonIds')
+        return (kind,tuple(sorted(ids))) if isinstance(ids,list) and all(isinstance(value,str) for value in ids) else None
+    if kind=='group_day':
+        cid, group = row.get('classId'),row.get('groupIndex')
+        return (kind,cid,group) if isinstance(cid,str) and type(group) is int else None
+    if kind in ('room_unavailable','teacher_absence'):return None
+    for field in ('classId','lessonId','teacherId','learnerId'):
+        if isinstance(row.get(field),str):return kind,row[field]
+    return None
+
+
 def extend_requirements(state,day,actions):
     """A new value for the same lesson or class replaces its saved value."""
     from .search_policy import canonical_actions
 
-    def scope(row):
-        kind=row['type']
-        if kind in ('pin_lesson','cancel_lesson'):return 'lesson_position',row['lessonId']
-        if kind=='consecutive_lessons':return kind,tuple(sorted(row['lessonIds']))
-        if kind=='group_day':return kind,row['classId'],row['groupIndex']
-        if kind=='room_unavailable' or kind=='teacher_absence':return None
-        for field in ('classId','lessonId','teacherId','learnerId'):
-            if field in row:return kind,row[field]
-        return None
-
-    replaced={scope(row) for row in actions}-{None}
+    replaced={action_scope(row) for row in actions}-{None}
     removed={row['lessonId'] for row in actions if row['type']=='cancel_lesson'}
     sequences=lesson_references([row for row in actions if row['type']=='consecutive_lessons'])
-    remaining=[row for row in requirements_for(state,day) if scope(row) not in replaced
+    remaining=[row for row in requirements_for(state,day) if action_scope(row) not in replaced
                and not (row['type']=='consecutive_lessons' and (sequences|removed).intersection(row['lessonIds']))]
     combined=canonical_actions([*remaining,*actions])
     if len(reusable(combined))>64:

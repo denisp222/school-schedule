@@ -258,6 +258,70 @@ def test_recheck_an_unresolved_old_turn_without_model_or_mutation(offline):
     assert option['stats']['externalCancelled']==3 and store.read()['revision']==1
 
 
+def test_edited_conditions_override_original_request_in_replay_and_followup(offline):
+    client,store=offline
+    revision={'revision':1,'date':DAY_WINDOW}
+    original=post(client,'/assistant/interpret',{**revision,'message':'Отменить уроки у Лесновой.'})
+    address={'threadId':original['threadId'],'turnId':original['turnId'],'revision':1}
+    edited=post(client,'/assistant/edit-conditions',{**address,'actions':[
+        {'type':'cancel_individual','learnerId':'pupil-2'},
+        {'type':'pin_lesson','lessonId':'ninth-1','period':1},
+    ]})
+    assert edited['mode']=='manual' and edited['turnId']!=original['turnId']
+    assert len(edited['actions'])==2
+    assert store.read()['revision']==1
+    assert client.post('/api/assistant/edit-conditions',json={**address,'actions':[]}).status_code==409
+    edited_address={**address,'turnId':edited['turnId']}
+    reopened=post(client,'/assistant/recheck',edited_address)
+    assert reopened['actions']==edited['actions']
+    additional=post(client,'/assistant/interpret',{**revision,'threadId':edited['threadId'],
+        'message':'Отменить математику 5б с 5 по 6 урок.'})
+    assert not additional['questions']
+    assert [a['learnerId'] for a in additional['actions'] if a['type']=='cancel_individual']==['pupil-2']
+    assert {a['lessonId'] for a in additional['actions'] if a['type']=='cancel_lesson'}=={'fifth-5','fifth-6'}
+    option=post(client,'/assistant/replay',{**address,'turnId':additional['turnId']})['variants'][0]
+    saved=post(client,'/assistant/apply',{'revision':1,'previewId':option['previewId']})
+    assert {l.get('learnerId') for l in saved['day']['externalActivities'] if l['cancelled']}=={'pupil-2'}
+
+
+def test_manual_form_can_resolve_a_question_without_changing_school_data(offline):
+    client,store=offline
+    log=AssistantHistory(store)
+    thread,turn=log.start(None,DAY_WINDOW,'Поставить математику позже.')
+    questions=['Какой урок поставить?', 'В какой кабинет?']
+    log.finish(turn,{'date':DAY_WINDOW,'reply':'Уточните занятие.','questions':questions,'unsupported':[],'actions':[]})
+    address={'threadId':thread,'turnId':turn,'revision':1}
+    pin={'type':'pin_lesson','lessonId':'fifth-1','period':3}
+    invalid=client.post('/api/assistant/edit-conditions',json={**address,'actions':[{**pin,'lessonId':'unknown'}]})
+    assert invalid.status_code==422
+    assert len(log.get(thread)['turns'])==1 and store.read()['revision']==1
+    response=post(client,'/assistant/edit-conditions',{**address,'actions':[pin],'questions':questions[1:]})
+    assert response['questions']==questions[1:]
+    assert response['actions']==[pin]
+    assert log.get(thread)['turns'][0]['response']['questions']==questions
+    assert store.read()['revision']==1
+
+
+def test_explicit_mixed_commands_need_no_provider(offline):
+    client,_=offline
+    result=post(client,'/assistant/interpret',{'revision':1,'date':DAY_WINDOW,
+        'message':'Альфова отсутствует на втором уроке. 9б ко второму уроку. Отменить математику 5б с 5 по 6 урок.'})
+    assert not result['questions'] and not result['unsupported']
+    assert {'type':'teacher_absence','teacherId':'a','first':2,'last':2} in result['actions']
+    assert {'type':'class_day','classId':'ninth','first':2,'last':7} in result['actions']
+    assert {a['lessonId'] for a in result['actions'] if a['type']=='cancel_lesson'}=={'fifth-5','fifth-6'}
+
+
+def test_redundant_questions_are_removed_without_hiding_unresolved_items():
+    from app.day_request import ground_reply
+    raw={'date':DAY_WINDOW,'reply':'Уточните время.','actions':[],
+         'questions':['Альфова весь день или только на части уроков?','К какому уроку приходит 9б?',
+                      'В какой кабинет?','В какой кабинет?'],'unsupported':[]}
+    grounded=ground_reply(raw,local_school(),DAY_WINDOW,[
+        'Альфова отсутствует на втором уроке. 9б ко второму уроку.'])
+    assert grounded['questions']==['В какой кабинет?']
+
+
 def test_ordered_pins_grade_scope_and_distinct_subjects():
     from app.day_request import lesson_requests, _subject_mentions
     state=school()

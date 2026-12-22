@@ -206,7 +206,8 @@ verifiedActions — явные условия, уже сопоставленны
 Для отсутствия и времени занятий достаточно справочников. Для переноса не показанного урока уточни класс или учителя.
 Если фамилия, урок или дата неоднозначны, добавь вопрос, не угадывай. Выбранная дата фиксирована;
 при просьбе о другой дате попроси выбрать эту дату над полем запроса, actions оставь пустым.
-В уточняющем диалоге верни ВСЕ действующие условия предыдущих сообщений с учётом исправлений.
+В уточняющем диалоге используй currentConversationPlan как последнюю версию списка условий. Верни действующие условия с учётом новой просьбы. Не восстанавливай прежние ошибочные варианты.
+В questions помещай только сведения, которых действительно не хватает для выбора действия. Если класс, преподаватель, занятие или номер урока уже назван либо однозначно следует из расписания, используй его. Готовность к подбору и применение варианта пользователь подтверждает в интерфейсе. Не проси об этом в questions.
 Сохранённые настройки из existingDayConditions автоматически учитываются при подборе. Для снятия предложи открыть «Условия дня».
 Уже сохранённое отсутствие нельзя удалить просьбой: предложи раздел «Отсутствия» и укажи это в unsupported.
 Неподдержанное ОБЯЗАТЕЛЬНО перечисляй в unsupported, не подменяй похожим действием:
@@ -266,7 +267,7 @@ def ground_joint_refusal(raw,state,day,message,history=()):
     return ground_reply(raw,state,day,[r['content'] for r in history if r['role']=='user']+[message])
 
 
-def messages_for(state, day, message, history, *, full_context=False, verified_history=None):
+def messages_for(state, day, message, history, *, full_context=False, verified_history=None, current_plan=None):
     from .class_hours import leader_map,leader_room
     from .day_conditions import requirements_for
     if not isinstance(message, str) or not message.strip() or len(message) > 4000:
@@ -315,6 +316,8 @@ def messages_for(state, day, message, history, *, full_context=False, verified_h
                    if isinstance(r,dict) and r.get('role')=='user' and isinstance(r.get('content'),str)]
     verified,_=verified_actions(state,day,user_messages+[message])
     context['verifiedActions']=verified
+    if current_plan is not None:
+        context['currentConversationPlan']=current_plan
     if full_context:
         from .model import week_dates
         from .rotation import week as effective_week,number as cycle_number
@@ -406,7 +409,7 @@ def _check_rov_time(state, day, subject, lesson, row, request_text, *, explicit=
     raise AssistantError('По умолчанию «Разговоры о важном» идут первым уроком понедельника. Для переноса укажите точный номер урока на выбранный понедельник.')
 
 
-def validate_interpretation(raw, state, day, request_text='', *, replay=False, manual_pins=False):
+def validate_interpretation(raw, state, day, request_text='', *, replay=False, manual_pins=False, approved=()):
     raw=compose_class_hour_steps(raw,state,day,request_text)
     try:
         parsed = Interpretation.model_validate(raw)
@@ -440,6 +443,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
     cancelled_lessons={l['id']:l for l in base_for_day(state,day) if replay or l['id'] in saved_cancels}
     permits={a.lessonId for a in parsed.actions if isinstance(a,Eighth)}
     existing_permits={r['lessonId'] for r in saved_conditions if r['type']=='allow_eighth'}
+    existing_permits.update(r['lessonId'] for r in approved if r['type']=='allow_eighth')
     if permits-existing_permits and not re.search(r'восьм|(?<!\d)8\s*(?:-?[ймго]+\s*)?урок',request_text.lower()):
         raise AssistantError('Восьмой урок разрешается только по вашей явной просьбе.')
     unique = set()
@@ -454,9 +458,10 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
         if isinstance(action, Placement):
             raise AssistantError('Ручное назначение кабинета доступно в таблице расписания.')
         row = action.model_dump()
+        reviewed = row in approved
         encoded = json.dumps(row, sort_keys=True)
         if encoded in unique:
-            raise AssistantError('Помощник повторил условие. Уточните просьбу.')
+            raise AssistantError('Это условие уже есть в списке.')
         unique.add(encoded)
         if isinstance(action, (Absence, ClassDay, GroupDay, Room, TeacherWindow)) and action.last < action.first:
             raise AssistantError('В условии перепутаны первый и последний уроки. Уточните просьбу.')
@@ -466,7 +471,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
                 raise AssistantError('Заменяемый урок этого класса не найден. Проверьте предмет и дату.')
             saved=any({k:v for k,v in r.items() if v is not None}=={k:v for k,v in row.items() if v is not None}
                       for r in saved_conditions)
-            if not saved and not re.search(r'классн\w*\s+час|кл\s*/\s*ч',request_text.lower()):
+            if not (saved or reviewed) and not re.search(r'классн\w*\s+час|кл\s*/\s*ч',request_text.lower()):
                 raise AssistantError('Классный час назначается только по вашей явной просьбе.')
             try:event=create(state,day,action.classId,action.lessonId,action.replaceLessonId,action.period)
             except ValueError as error:raise AssistantError(str(error)) from None
@@ -481,7 +486,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
         elif isinstance(action,(JoinTechnology,AllowTechnology)):
             if action.teacherId not in ix['teachers']:
                 raise AssistantError('Преподаватель технологии не найден.')
-            saved=saved_conditions
+            saved=[*saved_conditions, *approved]
             if row not in saved and not re.search(r'технолог|\bтруд|подгрупп',request_text.lower()):
                 raise AssistantError('Объединение подгрупп технологии нужно разрешить явно.')
             if action.safetyApproved and row not in saved and not re.search(r'безопас|подтвержд|условия',request_text.lower()):
@@ -515,7 +520,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
             try:joined=create(rows,action.teacherId,action.period,day,action.roomId)
             except (StopIteration,KeyError):raise AssistantError('Совместный урок должен провести один из преподавателей выбранных занятий.') from None
             subject=ix['subjects'][joined['subjectId']]
-            _check_rov_time(state,day,subject,joined,row,request_text)
+            _check_rov_time(state,day,subject,joined,row,request_text,explicit=reviewed)
             errors=joint_problems(state,joined,day)
             if errors:raise AssistantError(errors[0])
             if action.period==8 and joined['id'] not in permits:
@@ -545,7 +550,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
             aliases=individual_labels(state)
             if action.learnerId not in aliases:
                 raise AssistantError('Индивидуальный ученик не найден. Уточните класс и номер ученика в классе.')
-            if not replay and action.learnerId not in confirmed_learners:
+            if not replay and not reviewed and action.learnerId not in confirmed_learners:
                 raise AssistantError('Для отмены индивидуальных занятий укажите ученика и подтвердите отмену всех его занятий на эту дату.')
             slots=sum(r['last']-r['first']+1 for r in matching(state,day) if r.get('learnerId')==action.learnerId)
             labels.append(f"{aliases[action.learnerId]}: отменить все индивидуальные уроки ({slots})" if slots
@@ -555,7 +560,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
             from .day_request import TEACHING, _normalize
             chosen=targets.get(action.lessonId)
             saved=row in saved_conditions
-            if (not saved and not TEACHING.search(_normalize(request_text)) and
+            if (not (saved or reviewed) and not TEACHING.search(_normalize(request_text)) and
                     not re.search(r'замен|подмен|вместо|провед|провест|возьм',request_text.casefold())):
                 raise AssistantError('Разовая замена требует явной просьбы. Назовите уроки и преподавателя.')
             if not saved and chosen and chosen['teacherIds']!=[action.originalTeacherId]:
@@ -568,7 +573,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
         elif isinstance(action, TeacherWindow):
             if action.teacherId not in ix['teachers'] or not set(action.classIds)<=ix['classes'].keys() or len(set(action.classIds))!=len(action.classIds):
                 raise AssistantError('Для ограничения уроков уточните учителя и классы.')
-            if action.cancelOtherClasses and not replay and row not in saved_conditions and not re.search(
+            if action.cancelOtherClasses and not (replay or reviewed) and row not in saved_conditions and not re.search(
                 r'\b(?:только|остальн\w*|кроме)\b',request_text.lower()):
                 raise AssistantError('Уточните, нужно ли отменить остальные обычные уроки этого учителя.')
             _window_cancellations(lessons.values(), [row])
@@ -618,7 +623,7 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
                 checked=deepcopy(lesson)
                 if lesson.get('joint') and action.period!=lesson['period']:
                     raise AssistantError('Для переноса совместного урока укажите вместе его классы, преподавателя и новый номер урока.')
-                _check_rov_time(state,day,ix['subjects'][lesson['subjectId']],checked,row,request_text,explicit=manual_pins)
+                _check_rov_time(state,day,ix['subjects'][lesson['subjectId']],checked,row,request_text,explicit=manual_pins or reviewed)
                 if action.lessonId in permits:checked['eighthOn']=day
                 if not period_allowed(state,checked,action.period,parse_date(day).weekday(),date=day):
                     raise AssistantError('Такое закрепление нарушает правило восьмого урока.')
@@ -669,9 +674,14 @@ def validate_interpretation(raw, state, day, request_text='', *, replay=False, m
     return parsed.model_dump(), labels
 
 
-def review_interpretation(raw,state,day,request_text='',*,replay=False):
+def review_interpretation(raw,state,day,request_text='',*,replay=False,approved=()):
     """Retain independently valid actions when part of a request cannot be checked."""
-    try:return validate_interpretation(raw,state,day,request_text,replay=replay)
+    if isinstance(raw,dict) and isinstance(raw.get('actions'),list) and len(raw['actions'])<=64:
+        # Some providers return the same JSON action twice. Preserve the order
+        # and leave incompatible actions for the regular consistency check.
+        unique = {json.dumps(row,sort_keys=True):row for row in raw['actions']}
+        raw = {**raw, 'actions':list(unique.values())}
+    try:return validate_interpretation(raw,state,day,request_text,replay=replay,approved=approved)
     except AssistantError as error:
         original=str(error)
     if (not isinstance(raw,dict) or raw.get('date')!=day or not isinstance(raw.get('actions'),list)
@@ -685,7 +695,7 @@ def review_interpretation(raw,state,day,request_text='',*,replay=False):
                  and a.get('lessonId') and a.get('lessonId')==row.get('lessonId')
                  and (a.get('type'),row.get('type')) in (('allow_eighth','pin_lesson'),('pin_lesson','allow_eighth'))]
         try:
-            part,_=validate_interpretation({**raw,'actions':[row,*related]},state,day,request_text,replay=replay)
+            part,_=validate_interpretation({**raw,'actions':[row,*related]},state,day,request_text,replay=replay,approved=approved)
         except AssistantError as error:
             rejected.append(str(error))
         else:
@@ -694,7 +704,7 @@ def review_interpretation(raw,state,day,request_text='',*,replay=False):
     notices=list(dict.fromkeys([*raw['questions'],*rejected]))[:8]
     return validate_interpretation({**raw,'actions':accepted,'questions':notices,
                                     'reply':'Проверьте распознанные условия и уточнения ниже.'},
-                                   state,day,request_text,replay=replay)
+                                   state,day,request_text,replay=replay,approved=approved)
 
 
 def apply_room_closures(state,weekday,actions):

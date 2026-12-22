@@ -61,6 +61,26 @@ class AssistantHistory:
             response.setdefault('events',[]).append(redact({'kind':kind,'created':self.store.now(),**details}))
             db.execute('UPDATE assistant_turns SET response=? WHERE id=?',(json.dumps(response,ensure_ascii=False),turn))
 
+    def save_edit(self, thread_id, source_id, response):
+        """Store the reviewed plan as a turn without rewriting the AI's answer."""
+        turn_id = uuid4().hex
+        now = self.store.now()
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute(
+                'SELECT id,response FROM assistant_turns WHERE thread_id=? AND response IS NOT NULL ORDER BY rowid DESC',
+                (thread_id,),
+            )
+            latest = next((ident for ident, raw in rows if not json.loads(raw).get('program')), None)
+            if latest != source_id:
+                from .store import Conflict
+                raise Conflict('В диалоге уже есть более свежие условия. Откройте его заново.')
+            db.execute('INSERT INTO assistant_turns VALUES (?,?,?,?,?,?,?)',
+                       (turn_id, thread_id, now, 'Условия изменены вручную.',
+                        json.dumps(redact(response), ensure_ascii=False), '', 'understood'))
+            db.execute('UPDATE assistant_threads SET updated=? WHERE id=?', (now, thread_id))
+        return turn_id
+
     def list(self,offset=0):
         if type(offset) is not int or offset<0:raise ValueError('Некорректная страница истории.')
         with self.store.connect() as db:

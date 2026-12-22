@@ -130,6 +130,7 @@ function reviewQuestion(text) {
 function renderAssistant() {
   const a = S.ai;
   if (!a.date) a.date = S.date;
+  if (S.chatHidden===undefined)S.chatHidden=localStorage.getItem('assistant-history-collapsed')==='true';
   if (!a.status) { ensureAssistantStatus(); return `<div class="page">${pageHead('', 'AI-помощник', 'Загружаем подключение…')}</div>`; }
   const ready = a.status.configured;
   const response = a.response;
@@ -139,7 +140,9 @@ function renderAssistant() {
     .filter(row => !['teacher_absence','allow_class_gaps','place_lesson'].includes(row.type));
   return `<div class="page assistant-page">
     ${pageHead('', 'AI-помощник', 'Помощь по программе, данные школы и изменения расписания.', button('Настройки', 'assistant-settings', 'ghost', 'settings'))}
-    <div class="assistant-tools">${button(S.chatHidden?'Показать диалоги':'Скрыть диалоги','chat-toggle','ghost')}</div><div class="assistant-layout ${S.chatHidden?'history-hidden':''}" style="--chat-width:${chatWidth()}px">${assistantHistoryList()}<div class="chat-divider" role="separator" aria-label="Изменить ширину диалогов" aria-orientation="vertical" tabindex="0" aria-valuemin="200" aria-valuemax="440" aria-valuenow="${chatWidth()}"></div><div class="assistant-workspace">
+    <div class="assistant-layout ${S.chatHidden?'history-hidden':''}" style="--chat-width:${chatWidth()}px">
+    ${S.chatHidden ? `<div class="conversation-rail">${assistantHistoryToggle(false)}</div>` : assistantHistoryList()}
+    <div class="chat-divider" role="separator" aria-label="Изменить ширину диалогов" aria-orientation="vertical" tabindex="0" aria-valuemin="200" aria-valuemax="440" aria-valuenow="${chatWidth()}"></div><div class="assistant-workspace">
       <div class="assistant-scope">
         <label class="field"><span>Расписание</span><select class="input" id="assistant-scope" ${a.pending?'disabled':''}>
           <option value="day" ${annual?'':'selected'}>На дату</option>
@@ -158,30 +161,24 @@ function renderAssistant() {
       ${response?.program ? renderProgramResponse(response.program) : ''}
       ${annual && response ? renderAnnualAssistantResponse(response) : ''}
       ${response && !response.program && !annual ? `<section class="assistant-understood" aria-labelledby="assistant-understood-title">
-        <h2 id="assistant-understood-title">${needsReview?'Нужно уточнить':'Проверьте условия'}</h2>
-        ${response.questions.map(reviewQuestion).join('')}
-        ${response.unsupported.map(s => notice(s, 'warn')).join('')}
-        ${needsReview && response.turnId ? button('Проверить заново без запроса к AI','assistant-recheck','small ghost','',a.pending?'disabled':'') : ''}
-        ${reviewCancellations(response,a.date)}
-        ${response.labels.length ? `<details ${response.labels.length<6?'open':''}><summary>Условия: ${response.labels.length}</summary><ul>${response.labels.map(s => `<li>${esc(s)}</li>`).join('')}</ul></details>` : ''}
+        <h2 class="sr-only" id="assistant-understood-title">Условия подбора</h2>
+        ${renderConditionPanel(response)}
         ${a.replay ? `
           ${individualPermission(a.replay,a.date)}
           ${needsReview?'<p class="assistant-note">Подбор учтёт условия из списка. Пункты выше останутся на проверку.</p>':''}
           <div class="assistant-actions">
-            ${button(needsReview?'Подобрать по подтверждённым условиям':'Условия верны, подобрать варианты',
-                    needsReview?'assistant-replay':'assistant-preview','primary','',a.pending?'disabled':'')}
-            ${button('Сохранить условия дня','assistant-save-conditions','ghost','',a.pending?'disabled':'')}
+            ${button(needsReview?'Подобрать по подтверждённым условиям':'Подобрать расписание',
+                    needsReview?'assistant-replay':'assistant-preview','primary','',a.pending || a.conditionEditor?'disabled':'')}
+            ${button('Сохранить условия дня','assistant-save-conditions','ghost','',a.pending || a.conditionEditor?'disabled':'')}
           </div>` : ''}
       </section>` : ''}
       ${assistantPreview()}
       ${a.replay && (!response || response.program?.insight && !a.preview?.variants?.length) ? `<section class="assistant-understood">
-        <h2>Условия из диалога</h2>
-        ${reviewCancellations(a.replay,a.date)}
+        ${renderConditionPanel(a.replay)}
         ${individualPermission(a.replay,a.date)}
-        ${a.replay.labels?.length ? `<details><summary>Посмотреть условия</summary><ul>${a.replay.labels.map(label=>`<li>${esc(label)}</li>`).join('')}</ul></details>` : ''}
         <div class="assistant-actions">
-          ${button('Повторить подбор','assistant-replay','primary','',a.pending?'disabled':'')}
-          ${button('Сохранить условия дня','assistant-save-conditions','ghost','',a.pending?'disabled':'')}
+          ${button('Повторить подбор','assistant-replay','primary','',a.pending || a.conditionEditor?'disabled':'')}
+          ${button('Сохранить условия дня','assistant-save-conditions','ghost','',a.pending || a.conditionEditor?'disabled':'')}
         </div>
       </section>` : ''}
       <form id="assistant-request-form" class="assistant-composer">
@@ -252,7 +249,8 @@ function showAssistantBaseReview(response, index = 0) {
 
 function assistantReset() {
   if(typeof stopVoiceCapture==='function' && isVoiceBusy())stopVoiceCapture(false);
-  Object.assign(S.ai,{messages:[],text:'',response:null,replay:null,preview:null,selected:0,error:'',threadId:null,programContext:false});
+  Object.assign(S.ai,{messages:[],text:'',response:null,replay:null,preview:null,selected:0,error:'',threadId:null,programContext:false,
+    conditionsOpen:true,conditionEditor:null});
   localStorage.removeItem('assistant-draft');
 }
 
@@ -274,6 +272,7 @@ async function sendAssistant(form) {
   if(isVoiceBusy()) {toast('Сначала остановите запись.');return;}
   const a = S.ai;
   const message = String(new FormData(form).get('message') || '').trim();
+  if(a.conditionEditor) { toast('Сохраните правку условия или закройте редактор.'); return; }
   if (!message) { a.error = 'Напишите, что нужно изменить.'; render(); return; }
   await assistantWork('Помощник разбирает просьбу. Расписание пока не меняется…', async () => {
     if(a.mode==='annual') {
@@ -288,7 +287,8 @@ async function sendAssistant(form) {
     const result=await api('/assistant/interpret',{revision:S.revision,date:a.date,message,threadId:a.threadId,programContext:!!(a.response?.program||a.programContext),
       history:a.messages.filter(m=>!m.error && !m.notice).slice(-10).map(({role,content})=>({role,content}))});
     a.threadId=result.threadId;a.programContext=!!result.program;
-    if(!result.program?.insight)a.replay=result.actions?.length?{id:result.turnId,labels:result.labels,actions:result.actions,revision:result.revision}:null;
+    if(!result.program?.insight)a.replay=result.actions?.length?{...result,id:result.turnId}:null;
+    a.conditionsOpen=true;a.conditionEditor=null;
     a.messages.push({role: 'user', content: message});
     const content = JSON.stringify({ date: result.date, reply: result.reply, actions: result.actions,
       questions: result.questions, unsupported: result.unsupported });
@@ -323,7 +323,11 @@ function assistantHistoryList() {
   if(!a.history)ensureAssistantHistory();
   const groups=new Map();for(const row of a.history||[]) {if(!groups.has(row.date))groups.set(row.date,[]);groups.get(row.date).push(row);}
   const rows=[...groups.entries()].sort(([a],[b])=>b.localeCompare(a)).map(([date,items])=>`<section aria-label="Диалоги на ${fmtDate(date)}"><h3 class="conversation-date">${fmtDate(date)}</h3>${items.map(row=>`<div class="conversation-entry"><button class="assistant-history-row ${row.id===a.threadId?'active':''}" data-action="assistant-open-thread" data-id="${esc(row.id)}" aria-current="${row.id===a.threadId?'true':'false'}"><span title="${esc(row.title)}">${esc(row.title)}</span></button><button class="conversation-delete" data-action="assistant-delete-thread" data-id="${esc(row.id)}" aria-label="Удалить диалог: ${esc(row.title)}" title="Удалить диалог">${icon('trash',14)}</button></div>`).join('')}</section>`).join('');
-  return `<aside class="conversation-sidebar" aria-label="Диалоги"><div class="conversation-heading"><h2>Диалоги</h2>${button('Новый диалог','assistant-new','ghost','plus')}</div><div class="conversation-list">${!a.history?'<p class="assistant-note">Загружаем диалоги…</p>':rows||'<p class="assistant-note">Здесь появятся ваши диалоги.</p>'}${a.historyMore?button('Показать ещё','assistant-more-history','ghost'):''}</div></aside>`;
+  return `<aside class="conversation-sidebar" id="assistant-history" aria-label="Диалоги">
+    <div class="conversation-heading">
+      <div class="conversation-title"><h2>Диалоги</h2>${assistantHistoryToggle(true)}</div>
+      ${button('Новый диалог','assistant-new','ghost','plus')}
+    </div><div class="conversation-list">${!a.history?'<p class="assistant-note">Загружаем диалоги…</p>':rows||'<p class="assistant-note">Здесь появятся ваши диалоги.</p>'}${a.historyMore?button('Показать ещё','assistant-more-history','ghost'):''}</div></aside>`;
 }
 
 async function openAssistantThread(id) {
@@ -339,9 +343,9 @@ async function openAssistantThread(id) {
     else a.messages.push({role:'assistant',content:turn.error || 'Запрос не завершён.',error:true,text:turn.error || 'Запрос не завершён.'});
   }
   const last=thread.turns.at(-1);
-  const plan=last?.response?.program?.insight
-    ? [...thread.turns].reverse().find(turn=>!turn.response?.program?.insight) : last;
-  if(plan?.response?.actions?.length)a.replay={id:plan.id,labels:plan.response.labels,actions:plan.response.actions};
+  const plan=last?.response?.program?.insight || !last?.response
+    ? [...thread.turns].reverse().find(turn=>turn.response && !turn.response.program) : last;
+  if(plan?.response?.actions?.length)a.replay={...plan.response,id:plan.id,turnId:plan.id};
   if(last?.response && last.status!=='applied')a.response={questions:[],unsupported:[],labels:[],...last.response,turnId:last.id};
   render();
 }
@@ -563,8 +567,9 @@ document.addEventListener('click', async e => {
     a.status = await api('/assistant/settings', {removeKey: true, model: a.status.model});
     a.connectionMessage = 'Ключ удалён с этого компьютера.';
   }, true);
-  if(action==='assistant-recheck')return assistantWork('Сверяем с расписанием…',()=>recheckTurn(a.response.turnId));
+  if(action==='assistant-recheck')return assistantWork('Сверяем с расписанием…',()=>recheckTurn(selectedConversationPlan().turnId));
   if (['assistant-preview','assistant-replay','assistant-save-conditions'].includes(action)) {
+    if(a.pending || a.conditionEditor || !a.replay)return;
     if(a.replay && a.replay.revision!==S.revision) {
       const old=a.replay;
       try {

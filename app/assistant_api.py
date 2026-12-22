@@ -137,6 +137,44 @@ def open_keys(body: dict):
     return {'opened': True}
 
 
+def conversation_context(turns):
+    """A manually reviewed plan supersedes the earlier wording in the chat."""
+    for index in range(len(turns)-1, -1, -1):
+        response = turns[index].get('response') or {}
+        if response.get('mode') == 'manual':
+            return turns[index+1:], response['actions']
+    return turns, None
+
+
+def keep_reviewed_actions(raw, approved, verified):
+    if not approved or not isinstance(raw,dict) or not isinstance(raw.get('actions'),list):
+        return raw
+    from .day_conditions import action_scope
+
+    def key(row):
+        # A newer explicit request can change a reviewed absence/room range.
+        if row.get('type') in ('teacher_absence','room_unavailable'):
+            value = row.get('teacherId') if row['type']=='teacher_absence' else row.get('roomId')
+            return (row['type'],value) if isinstance(value,str) else None
+        return action_scope(row)
+
+    explicit = {key(row) for row in verified} - {None}
+    retained = [row for row in approved if key(row) not in explicit]
+    protected = {key(row) for row in retained} - {None}
+    actions = [row for row in raw['actions'] if not isinstance(row,dict) or key(row) not in protected]
+    return {**raw, 'actions':[*actions,*retained]}
+
+
+def validated_plan(raw, state, day, text='', *, replay=False, approved=(), strict=False):
+    from .search_policy import canonical_actions
+    check = ai_planner.validate_interpretation if strict else ai_planner.review_interpretation
+    draft,labels = check(raw,state,day,text,replay=replay,approved=approved)
+    ordered = canonical_actions(draft['actions'])
+    if ordered != draft['actions']:
+        return ai_planner.validate_interpretation({**draft,'actions':ordered},state,day,text,replay=replay,approved=approved)
+    return draft,labels
+
+
 @router.post('/interpret')
 def interpret(body: dict):
     server = context()
@@ -153,28 +191,34 @@ def interpret(body: dict):
     log=history()
     thread=log.get(body['threadId']) if body.get('threadId') else None
     if thread and thread['date']!=day:raise ValueError('Диалог относится к другой дате. Начните новый диалог.')
-    past=[{'role':'user','content':turn['request']} for turn in thread['turns']] if thread else body.get('history',[])
+    turns, reviewed = conversation_context(thread['turns']) if thread else ([], None)
+    approved = reviewed or []
+    past = [{'role':'user','content':turn['request']} for turn in turns] if thread else body.get('history',[])
     assistant=connection();status=assistant.status()
-    messages=ai_planner.messages_for(current['state'],day,body.get('message'),body.get('history',[]),
-                                     full_context=status['paidEnabled'],verified_history=past)
     thread_id,turn_id=log.start(body.get('threadId'),day,body.get('message'))
     try:
         from .absence_request import parse_absence_request
-        from .day_request import local_request
-        local=(parse_absence_request(current['state'],day,body.get('message'))
-               if not body.get('history') and not body.get('threadId') else None)
+        from .day_request import local_request, verified_actions
+        state = current['state']
+        local = parse_absence_request(state,day,body['message']) if not thread and not past else None
         if local is None and (thread or not body.get('history')):
-            local=local_request(current['state'],day,body['message'],thread)
+            local=local_request(state,day,body['message'],thread)
         if local is not None:raw,model=local,'Локальный разбор'
-        else:raw,model=assistant.interpret(messages,expected_provider=status['provider'],expected_model=status['model'])
-        raw=ai_planner.ground_joint_refusal(raw,current['state'],day,body.get('message',''),past)
+        else:
+            previous = next((response.get('actions',[]) for t in reversed(turns)
+                             if (response:=t.get('response')) and not response.get('program')), reviewed)
+            messages=ai_planner.messages_for(state,day,body['message'],past[-10:] if reviewed is not None else body.get('history',[]),
+                                            full_context=status['paidEnabled'],verified_history=past,current_plan=previous)
+            raw,model=assistant.interpret(messages,expected_provider=status['provider'],expected_model=status['model'])
+        raw=ai_planner.ground_joint_refusal(raw,state,day,body['message'],past)
+        if approved:
+            explicit,_ = verified_actions(state,day,[*(turn['request'] for turn in turns),body['message']])
+            if local:
+                # Locally resolved replacements are also explicit updates.
+                explicit += [row for row in raw['actions'] if row['type']=='replace_teacher' and row not in approved]
+            raw = keep_reviewed_actions(raw,approved,explicit)
         text='\n'.join(r['content'] for r in past if r.get('role')=='user')+'\n'+body.get('message','')
-        draft,labels=ai_planner.review_interpretation(raw,current['state'],day,text)
-        from .search_policy import canonical_actions
-        draft['actions']=canonical_actions(draft['actions'])
-        if draft['actions']:
-            # Keep labels in exactly the same order as the canonical actions.
-            draft,labels=ai_planner.validate_interpretation(draft,current['state'],day,text)
+        draft,labels=validated_plan(raw,state,day,text,approved=approved)
     except Exception as exc:
         log.finish(turn_id,error=str(exc) if isinstance(exc,ValueError) else 'Не удалось обработать просьбу. Расписание не изменено.',status='error')
         raise
@@ -285,9 +329,7 @@ def reviewed_turn(body,current):
     from .model import absence_periods
     thread=history().get(str(body.get('threadId','')))
     day=context().require_day(thread['date'])
-    requests=[]
-    for turn in thread['turns']:
-        requests.append(turn['request'])
+    for index, turn in enumerate(thread['turns']):
         if turn['id']==body.get('turnId'):
             response=turn['response'] or {}
             break
@@ -297,19 +339,52 @@ def reviewed_turn(body,current):
         raise ValueError('Условия этого запроса ещё нуждаются в уточнении.')
     raw={key:response.get(key) for key in ('date','reply','actions','questions','unsupported')}
     state=current['state']
-    raw=ground_reply(raw,state,day,requests)
+    turns,approved = conversation_context(thread['turns'][:index+1])
+    requests = [item['request'] for item in turns]
+    if response.get('mode')!='manual':
+        raw=ground_reply(raw,state,day,requests)
     if turn.get('status')=='applied' or any(e.get('kind')=='conditions_saved' for e in response.get('events',[])):
         # A dated absence can be corrected in its register after applying the chat.
         raw['actions']=[row for row in raw['actions'] if row['type']!='teacher_absence' or
             set(range(row['first'],row['last']+1))<=absence_periods(state,row['teacherId'],day)]
-    draft,labels=ai_planner.review_interpretation(raw,current['state'],day,'\n'.join(requests),replay=True)
-    return {**draft,'labels':labels,'threadId':thread['id'],'turnId':turn['id'],'revision':current['revision']}
+    draft,labels=validated_plan(raw,state,day,'\n'.join(requests),replay=True,approved=approved or [])
+    return {**draft,'labels':labels,'mode':response.get('mode'),'threadId':thread['id'],
+            'turnId':turn['id'],'revision':current['revision']}
 
 
 @router.post('/recheck')
 def recheck(body:dict):
     """Re-evaluate saved requests locally after a correction or app update."""
     return reviewed_turn(body,snapshot(body))
+
+
+@router.post('/edit-conditions')
+def edit_conditions(body:dict):
+    """Validate a form edit locally and preserve it in the conversation."""
+    current = snapshot(body)
+    original = reviewed_turn(body,current)
+    actions = body.get('actions')
+    if not isinstance(actions,list) or len(actions)>64:
+        raise ValueError('Можно указать до 64 условий на дату.')
+    locked = {'join_technology','allow_technology','allow_class_gaps','place_lesson'}
+    for row in actions:
+        if not isinstance(row,dict):
+            raise ValueError('Не удалось прочитать условие.')
+        if row.get('type') in locked and row not in original['actions']:
+            raise ValueError('Это особое условие можно снять, но для его изменения нужен отдельный редактор.')
+    notices = {}
+    for field in ('questions','unsupported'):
+        values = body.get(field,original[field])
+        if not isinstance(values,list) or not all(isinstance(value,str) and value in original[field] for value in values):
+            raise ValueError('Замечания изменились. Проверьте условия заново.')
+        notices[field] = list(dict.fromkeys(values))
+    day = original['date']
+    raw = {'date':day, 'reply':'Условия исправлены вручную.', 'actions':actions, **notices}
+    draft, labels = validated_plan(raw,current['state'],day,replay=True,approved=actions,strict=True)
+    snapshot(body)
+    response = {**draft,'labels':labels,'mode':'manual','model':'Ручное редактирование'}
+    turn_id = history().save_edit(original['threadId'],original['turnId'],response)
+    return {**response,'threadId':original['threadId'],'turnId':turn_id,'revision':current['revision']}
 
 
 def review_saved_request(body,current):

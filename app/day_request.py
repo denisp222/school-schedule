@@ -20,7 +20,9 @@ _INDIVIDUAL = re.compile(r'\b(?:индивидуальн\w*|инд[1-9]?(?=\s|\.
 _GRADE = re.compile(r'\b(1[01]|[1-9])(?:\s*-\s?(?:х|е|ых|й))?\s+класс\w*|\b(пят\w*|шест\w*|седьм\w*|восьм\w*|девят\w*|десят\w*)\s+класс\w*')
 _AFTER = re.compile(r'\bпосле\s+(' + _LESSON_NUMBER + r')\s+урок\w*')
 _SEQUENCE = re.compile(r'\bподряд\b|\bдруг\s+за\s+друг\w*\b|\bбез\s+перерыва\b')
-_PLACE = re.compile(r'\b(?:постав\w*|перенес\w*|перенест\w*|закреп\w*|провес\w*|провед\w*)\b')
+_PLACE = re.compile(r'\b(?:постав\w*|перенес\w*|перенест\w*|перестав\w*|сдвин\w*|закреп\w*|провес\w*|провед\w*)\b')
+_ARRIVAL = re.compile(r'\b(?:ко?\s+(' + _LESSON_NUMBER + r')\s+урок\w*|(?:начать|начина\w*|со?\s+)'
+                      r'\s*(' + _LESSON_NUMBER + r')\s+урок\w*)')
 _COUNT = {'два':2,'две':2,'три':3,'четыре':4}
 _NEGATE_SEQUENCE = re.compile(r'\b(?:убрат\w*|убер\w*|сня\w*|отмен\w*|не\s+(?:став\w*|надо|нужно))\b')
 TEACHING = re.compile(r'\b(?:будет\s+вест[иь]|будет\s+проводить|ведет|поведет|проведет|возьмет)\b')
@@ -78,7 +80,8 @@ def mentioned_entities(state, request_text):
 def _clauses(text):
     # A full stop after the second initial can also end a sentence.
     text = re.sub(r'(\b[А-ЯЁ]\.\s*[А-ЯЁ])\.(?=\s+[А-ЯЁ])',r'\1;',text)
-    divider = r'[\n;!?]+|(?<!\b[а-яa-z])\.(?=\s|$)|,\s*(?=(?:снять\b|отмен\w*|убра\w*|не\s+будет\b|\d+\s*[а-яa-z]\s+(?:физ|разговор)))'
+    divider = (r'[\n;!?]+|(?<!\b[а-яa-z])\.(?=\s|$)|,\s*(?:а\s+)?(?=(?:снять\b|отмен\w*|убра\w*|'
+               r'не\s+будет\b|\d+\s*[а-яa-z]\s+(?:физ|разговор|ко?\s|со?\s)))')
     return [part.strip() for part in re.split(divider, _normalize(text)) if part.strip()]
 
 
@@ -110,7 +113,12 @@ def specified_sequence_times(state,messages,scopes):
 
 def _subject_mentions(state,clause):
     names={row['id']:re.findall(r'[а-я]+',_normalize(row['name'])) for row in state['subjects']}
+    words=' '.join(re.findall(r'\w+',clause))
     mentions=set()
+    for row in state['subjects']:
+        abbreviation=' '.join(re.findall(r'\w+',_normalize(row.get('short') or '')))
+        if len(abbreviation.replace(' ',''))>=3 and re.search(r'(?<!\w)'+re.escape(abbreviation)+r'(?!\w)',words):
+            mentions.add(row['id'])
     for second in ('литератур','язык'):
         full_name=rf'\bродн\w*\s+{second}\w*'
         if re.search(full_name,clause):
@@ -369,17 +377,63 @@ def _joint(clause, refs, sources, subjects):
             'roomId':next(iter(refs['rooms']), None)}
 
 
-def _cancel(clause, refs, current, subjects):
+def _cancel(state, clause, refs, current, subjects, subject_ids=()):
     matches = [(subject,mention) for subject in (_ROV,_PE) if (mention:=subject.search(clause))]
-    if not refs['classes'] or len(matches)!=1:return []
-    subject,mention = matches[0]
-    if not _CANCEL.search(clause) and not re.search(r'\bбез\s*«?$',clause[:mention.start()]):return []
-    if re.search(r'\b(?:если|вместо|замен\w*|можно\s+ли|по\s+возможности|не\s+(?:отмен|сним|убир|убра|пропус))', clause):
+    if not refs['classes'] or len(matches)>1:return []
+    if re.search(r'\b(?:завтра|вчера|на\s+\d{1,2}[./]\d{1,2}|на\s+\d{1,2}\s+(?:января|февраля|марта|'
+                 r'апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря))',clause):return []
+    if re.search(r'\b(?:если|кроме|или|либо|кабинет\w*|вместо|замен\w*|можно\s+ли|по\s+возможности|'
+                 r'не\s+(?:отмен|сним|убир|убра|пропус|надо|нужно|требуется|просил))', clause):
         return []
+    if matches:
+        subject,mention = matches[0]
+        if not _CANCEL.search(clause) and not re.search(r'\bбез\s*«?$',clause[:mention.start()]):return []
+        targets = {sid for sid,row in subjects.items() if subject.search(_normalize(row['name']))}
+    elif len(subject_ids)==1 and _CANCEL.search(clause) and not _INDIVIDUAL.search(clause):
+        from .day_cancellations import _CLASS
+        if any(len(mentioned_entities(state,token)['classes'])!=1 for token in _CLASS.findall(clause)):
+            return []
+        targets = subject_ids
+    else:
+        return []
+    if len(refs['teachers'])>1:return []
     periods = _periods(clause)
+    if bounds := _RANGE.search(clause):
+        first,last=_lesson_number(bounds[1]),_lesson_number(bounds[3])
+        if first>last:return []
+        periods=set(range(first,last+1)) if bounds[2]!='и' else {first,last}
     return [{'type':'cancel_lesson','lessonId':l['id']} for l in current
-            if set(l['classIds']) <= refs['classes'] and subject.search(_normalize(subjects[l['subjectId']]['name']))
+            if set(l['classIds']) <= refs['classes'] and l['subjectId'] in targets
+            and (not refs['teachers'] or set(l['teacherIds'])==refs['teachers'])
             and (not periods or l['period'] in periods)]
+
+
+def _class_start(state, clause, refs, current):
+    if not refs['classes'] or refs['teachers'] or _subject_mentions(state,clause):
+        return []
+    if re.search(r'\b(?:если|не|или|кроме|позже|раньше|после|индивидуальн\w*|подгрупп\w*|отмен\w*|снять|кабинет\w*)\b',clause):
+        return []
+    match = _ARRIVAL.search(clause)
+    if not match or len(_periods(clause))!=1 or _RANGE.search(clause):
+        return []
+    first = _lesson_number(match[1] or match[2])
+    if first>7 or not re.search(r'\b(?:ко?|с|со|начать|начина\w*)\s+',match[0]):
+        return []
+    # A bare arrival request has no predicate besides coming or starting.
+    remainder = clause[:match.start()]+' '+clause[match.end():]
+    for row in state['classes']:
+        if row['id'] not in refs['classes']:continue
+        token = re.fullmatch(r'(\d+)\s*([а-яa-z])',_normalize(row['name']))
+        if token:
+            remainder = re.sub(rf'(?<!\w){token[1]}\s*[а-яa-z](?!\w)',
+                               lambda m: ' ' if mentioned_entities(state,m[0])['classes'] == {row['id']} else m[0],
+                               remainder)
+        else:
+            remainder = re.sub(r'(?<!\w)'+re.escape(_normalize(row['name']))+r'(?!\w)',' ',remainder)
+    permitted = r'\b(?:и|в|классы?|классам|классу|пусть|надо|нужно|долж\w*|прийти|приход\w*|прид\w*|уроки|начать|начина\w*|занятия|пожалуйста|поставить)\b'
+    if re.sub(permitted+r'|[\s,.]','',remainder):return []
+    if not refs['classes'] <= {cid for l in current for cid in l['classIds']}:return []
+    return [{'type':'class_day','classId':cid,'first':first,'last':8} for cid in sorted(refs['classes'])]
 
 
 def _absence(clause, refs):
@@ -399,20 +453,16 @@ def _absence(clause, refs):
 def _named_absences(state,day,clause,refs):
     from .absence_request import parse_absence_request
     if refs['classes'] or not refs['teachers']:return []
-    if _DAY_TEXT.search(clause):
-        parsed=parse_absence_request(state,day,re.sub(r'^нет\b','не будет',clause))
-        if parsed:return [r for r in parsed['actions'] if r['type']=='teacher_absence']
+    parsed=parse_absence_request(state,day,re.sub(r'^нет\b','не будет',clause))
+    if parsed:return [r for r in parsed['actions'] if r['type']=='teacher_absence']
     if len(refs['teachers'])!=1:return []
     if absence:=_absence(clause,refs):return [absence]
-    if (re.search(r'\bне будет\b',clause) and not _RANGE.search(clause)
-            and not re.search(r'\b(?:если|может|после|кроме|до|со?|или|отсутств\w*)\b',clause)
+    if (re.search(r'\b(?:не\s+будет|отсутствует)\b',clause) and not _RANGE.search(clause)
+            and not re.search(r'\b(?:если|может|после|кроме|до|со?|или|не\s+(?:будет\s+)?отсутств\w*)\b',clause)
             and len(periods:=_periods(clause))==1):
         period=next(iter(periods))
         return [{'type':'teacher_absence','teacherId':next(iter(refs['teachers'])),'first':period,'last':period}]
     return []
-
-
-_DAY_TEXT=re.compile(r'\b(?:весь|целый)\s+день\b')
 
 
 def school_day_actions(state,day,messages,scope=None):
@@ -476,11 +526,14 @@ def verified_actions(state, day, messages, *, school_actions=None, placements=No
     sources = sources_for(current)
     subjects = {s['id']:s for s in state['subjects']}
     joins, retired, cancels, absences = [], [], {}, {}
+    starts = {}
     for message in messages:
         new_joins, new_cancels = [], {}
         previous = ''
         for clause in _clauses(message):
             refs = mentioned_entities(state, clause)
+            for action in _class_start(state,clause,refs,current):
+                starts[action['classId']]=action
             if re.search(r'\b(?:верн\w*|остав\w*|не\s+(?:отмен|сним|убир)\w*)\b',clause):
                 for lesson in current:
                     name=_normalize(subjects[lesson['subjectId']]['name'])
@@ -501,7 +554,7 @@ def verified_actions(state, day, messages, *, school_actions=None, placements=No
                         and not re.search(r'\bне\s+|\bесли\b', clause)):
                     join = {**joins[0],'period':next(iter(periods))}
             if join:new_joins.append(join)
-            new_cancels.update((r['lessonId'],r) for r in _cancel(clause, refs, current, subjects))
+            new_cancels.update((r['lessonId'],r) for r in _cancel(state,clause,refs,current,subjects,_subject_mentions(state,clause)))
             part=clause.split(', поэтому')[0]
             for absence in _named_absences(state,day,part,refs if part==clause else mentioned_entities(state,part)):
                 absences[absence['teacherId']] = absence
@@ -518,7 +571,7 @@ def verified_actions(state, day, messages, *, school_actions=None, placements=No
         cancels.update(new_cancels)
     if school_actions is None:school_actions=school_day_actions(state,day,messages)[0]
     if placements is None:placements=lesson_requests(state,day,messages)[0]
-    return [*joins, *cancels.values(), *absences.values(), *school_actions, *placements], retired
+    return [*joins, *cancels.values(), *absences.values(), *starts.values(), *school_actions, *placements], retired
 
 
 def local_request(state,day,message,thread=None):
@@ -536,6 +589,8 @@ def local_request(state,day,message,thread=None):
             return raw
     clauses=_clauses(message)
     if not clauses or '?' in message:return None
+    current=lessons_for_day(state,day)
+    subjects={s['id']:s for s in state['subjects']}
     for clause in clauses:
         if resolve(state,day,[clause]).complete:continue
         refs=mentioned_entities(state,clause)
@@ -544,8 +599,15 @@ def local_request(state,day,message,thread=None):
         if (_named_absences(state,day,clause,refs) and not re.search(
                 r'постав|перенес|замен|сдвин|снять|отмен|кабинет|закры|исключ|разреш|окн|закреп|совмест|подряд|классн',clause)):
             continue
-        if (_ordered_pins(state,lessons_for_day(state,day),clause,refs,day,[message])
-                or _parallel_pins(state,lessons_for_day(state,day),clause,refs)):continue
+        if _class_start(state,clause,refs,current):continue
+        if (_cancel(state,clause,refs,current,subjects,_subject_mentions(state,clause))
+                and not re.search(r'\b(?:постав|перенес|добав|закреп|подряд|затем|потом|и\s+еще|классн)\w*',clause)):
+            continue
+        if (_ordered_pins(state,current,clause,refs,day,[message]) or _parallel_pins(state,current,clause,refs)):continue
+        if (len(refs['classes'])==1 and not re.search(
+                r'\b(?:и|затем|потом|кабинет\w*|после|до|не|нов\w*|восьм\w*)\b|(?<!\d)8\s*(?:-[йм]\s*)?урок',clause)
+                and not refs['rooms'] and (moves:=lesson_requests(state,day,[clause])[0])
+                and len(moves)==1 and moves[0]['type']=='pin_lesson'):continue
         if (all(list(teaching_scopes(state,part)) for part in re.split(r',\s+|\s+а\s+',clause))
                 and not re.search(r'отмен|снять|перенес|кабинет|отсутств|постав|не будет',clause)):
             continue
@@ -573,6 +635,7 @@ def ground_reply(raw, state, day, messages):
     joined_ids = {ident for row in joins for ident in row['lessonIds']}
     cancelled_ids = {row['lessonId'] for row in actions if row['type']=='cancel_lesson'}
     absence_ids = {row['teacherId'] for row in actions if row['type']=='teacher_absence'}
+    starts = {row['classId']:row for row in actions if row['type']=='class_day'}
     learners = {row['learnerId'] for row in actions if row['type']=='cancel_individual'}
     windows = {row['teacherId']:row for row in actions if row['type']=='teacher_lesson_window'}
     pinned_ids={row['lessonId'] for row in placements if row['type']=='pin_lesson'}
@@ -624,13 +687,22 @@ def ground_reply(raw, state, day, messages):
             return any((cid,tid) in sequence_scopes for ident in row['lessonIds'] if isinstance(ident,str)
                        for l in [sources.get(ident) or {}] for cid in l.get('classIds',[]) for tid in l.get('teacherIds',[]))
         if kind=='cancel_individual':return bool(pupil_scopes or pupil_questions)
+        if kind=='class_day':return isinstance(row.get('classId'),str) and row['classId'] in starts
         if kind=='teacher_lesson_window':return row.get('teacherId') in teacher_scopes
         return kind=='teacher_absence' and isinstance(row.get('teacherId'), str) and row['teacherId'] in absence_ids
 
     def superseded(value):
         if not isinstance(value, str):return False
         text = _normalize(value)
-        refs = mentioned_entities(state, text)['classes']
+        entities = mentioned_entities(state,text)
+        refs = entities['classes']
+        if (refs and refs <= starts.keys() and re.search(r'к какому уроку|со скольки|время начала|с какого урока',text)
+                and not re.search(r'закончи|окончани|до какого|предмет|учител|кабинет',text)):
+            return True
+        if (entities['teachers'] and entities['teachers'] <= absence_ids and not refs
+                and re.search(r'каких уроках|в какое время|весь день или|период отсутствия',text)
+                and not re.search(r'замен|перенос|кабинет|совмест',text)):
+            return True
         if (not refs and (grade:=_grade_classes(state,text)) and len(periods:=_periods(text))==1
                 and re.search(r'какой.*предмет|новый предмет|какой урок.*закрепить',text)
                 and not re.search(r'кабинет|замен|учител|совмест',text)):
@@ -683,7 +755,7 @@ def ground_reply(raw, state, day, messages):
     result['actions'] = [row for row in raw['actions'] if row in actions or not replaced(row)]
     result['actions'].extend(row for row in actions if row not in result['actions'])
     for key in ('questions','unsupported'):
-        result[key] = [text for text in raw[key] if not superseded(text)]
+        result[key] = list(dict.fromkeys(text for text in raw[key] if isinstance(text,str) and not superseded(text)))
     result['questions'].extend(q for q in [*cancel_questions,*sequence_questions.values(),*replacement_questions] if q not in result['questions'])
     if not result['actions'] and not result['questions'] and not result['unsupported'] and cancellations.complete:
         result['reply']='На эту дату нет подходящих занятий для отмены. Расписание осталось прежним.'

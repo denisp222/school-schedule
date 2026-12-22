@@ -53,7 +53,6 @@ document.addEventListener('click',async e=>{
       render();
     }
     if(a==='absence-reset'){S.absenceTeacher='';S.absenceFrom='';S.absenceTo='';render();}
-    if(a==='chat-toggle'){S.chatHidden=!S.chatHidden;render();}
     if(a==='school-advisor')await showSchoolAdvisor();
     if(a==='advisor-apply'){
       const r=await api('/annual/advice/apply',{revision:S.planAdvice.revision,previewId:S.planAdvice.previewId});S.data=r.state;S.revision=r.revision;closeSheet();S.page='plan';render();toast('Предложение сохранено в черновике. Проверьте расстановку уроков.');
