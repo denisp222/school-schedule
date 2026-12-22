@@ -161,7 +161,7 @@ class Interpretation(StrictModel):
     reply: str = Field(max_length=1800)
     questions: list[Annotated[str, Field(max_length=500)]] = Field(max_length=8)
     unsupported: list[Annotated[str, Field(max_length=500)]] = Field(max_length=8)
-    actions: list[Action] = Field(max_length=24)
+    actions: list[Action] = Field(max_length=64)
 
 
 SYSTEM = '''Ты помощник завуча. Ты ТОЛЬКО переводишь просьбу в условия на ОДИН выбранный день.
@@ -169,6 +169,7 @@ SYSTEM = '''Ты помощник завуча. Ты ТОЛЬКО перевод
 Постоянные ограничения находятся в permanentAvailability. firstMonday=false у предмета снимает закрепление «Разговоров о важном». По умолчанию это первый урок понедельника. На выбранный понедельник пользователь может явно указать другое время для «Разговоров о важном» через pin_lesson или join_lessons. Постоянное правило от этого не меняется.
 Ответ строго JSON: {"date":"YYYY-MM-DD","reply":"короткое пояснение на русском",
 "questions":[],"unsupported":[],"actions":[]}.
+Уже проверенные по сетке verifiedActions сохраняй, пока пользователь их не исправит. Не спрашивай повторного подтверждения, его запросит приложение. «Отменить уроки у класса» означает весь день, «с 5 по 7» — только этот диапазон включительно. У каждого ученика в списке отдельная отмена. Никогда не подменяй класс или предмет похожим. Новое уточнение заменяет прежний ошибочный предмет.
 Разрешённые actions (все поля обязательны, никаких дополнительных полей):
 {"type":"teacher_absence","teacherId":"id","first":2,"last":2} отсутствие учителя ТОЛЬКО на втором уроке.
 «На втором уроке» означает first=2,last=2; «на третьем» first=3,last=3.
@@ -342,12 +343,31 @@ def messages_for(state, day, message, history, *, full_context=False, verified_h
         })
     # Some open model templates use only the last system message. Keep rules
     # and context together so a second system message cannot replace the rules.
-    messages[0]['content'] += CONTEXT_MARKER + json.dumps(context, ensure_ascii=False,separators=(',',':'))
+    learner_tokens={row['id']:('local-pupil-'+str(n)) for n,row in enumerate(context['individualLearners'],1)
+                    if not re.fullmatch(r'pupil-\d+|[0-9a-f]{32}',row['id'])}
+    for row in context['individualLearners']:
+        row['id']=learner_tokens.get(row['id'],row['id'])
+    def private_field(match):
+        key=json.loads(match[1])
+        return '"learnerId":'+json.dumps(learner_tokens.get(key,key),ensure_ascii=False)
+    def hide_identifiers(text):
+        return re.sub(r'"learnerId"\s*:\s*("(?:[^"\\]|\\.)*")',private_field,text)
+    messages[0]['content'] += CONTEXT_MARKER + hide_identifiers(json.dumps(context, ensure_ascii=False,separators=(',',':')))
     for row in history:
         if not isinstance(row, dict) or row.get('role') not in ('user', 'assistant') or not isinstance(row.get('content'), str) or len(row['content']) > 6000:
             raise AssistantError('Не удалось прочитать диалог. Начните новую просьбу.')
         messages.append({'role': row['role'], 'content': row['content']})
     messages.append({'role': 'user', 'content': message.strip()})
+    # Older imports used transliterated surnames as IDs. Keep both names and
+    # such keys local, including when a previous turn is sent as JSON text.
+    from .day_cancellations import surname_pattern
+    for item in messages[1:]:
+        item['content']=hide_identifiers(item['content'])
+        for learner in state.get('individualLearners',[]):
+            pattern=surname_pattern(learner['name'])
+            if pattern:
+                alias=aliases[learner['id']]
+                item['content']=pattern.sub(alias,item['content'].replace(learner['name'],alias))
     return messages
 
 
@@ -655,7 +675,7 @@ def review_interpretation(raw,state,day,request_text='',*,replay=False):
     except AssistantError as error:
         original=str(error)
     if (not isinstance(raw,dict) or raw.get('date')!=day or not isinstance(raw.get('actions'),list)
-            or not 1<=len(raw['actions'])<=24 or not isinstance(raw.get('questions'),list)
+            or not 1<=len(raw['actions'])<=64 or not isinstance(raw.get('questions'),list)
             or not isinstance(raw.get('unsupported'),list)):
         raise AssistantError(original)
     accepted,rejected=[],[]
@@ -867,7 +887,10 @@ def _complete_result(state, day, actions, result, before):
     stats['joined']=sum(bool(l.get('joint') or l.get('technologyJoint')) and
                         not any(b['id']==l['id'] and b.get('joint')==l.get('joint') and b.get('technologyJoint')==l.get('technologyJoint') for b in before)
                         for l in after)
-    result.update(status='ok' if result['changes'] else 'unchanged',actions=deepcopy(actions),
+    result['otherCancellations']=[l for l in result['cancelled'] if l['id'] not in explicit]
+    stats['otherCancelled']=len(result['otherCancellations'])
+    stats['requestedCancelled']=stats['cancelled']-stats['otherCancelled']
+    result.update(status='ok' if result['changes'] or stats['externalCancelled'] else 'unchanged',actions=deepcopy(actions),
                   inputFingerprint=search_fingerprint(state,day,actions))
     return result
 
@@ -1076,6 +1099,23 @@ def _partial_result(state,day,actions,solver_available):
             except (DaySolverUnavailable,AssistantError):continue
             candidates.extend(options)
     labels_from=before+recover_requested_lessons(state,day,actions,before)
+    pin_reasons={}
+    if any(row['type']=='pin_lesson' for row in wishes):
+        from .commitments import matching
+        from .display_labels import individual_labels
+        fixed=prepared_state(state,day,hard)
+        aliases=individual_labels(fixed)
+        lessons={lesson['id']:lesson for lesson in fixed['days'][day]}
+        for row in wishes:
+            if row['type']!='pin_lesson' or row['lessonId'] not in lessons:continue
+            lesson=lessons[row['lessonId']]
+            for entry in matching(fixed,day,row['period']):
+                if entry['teacherId'] not in lesson['teacherIds']:continue
+                if entry['kind']=='individual':
+                    alias=aliases.get(entry.get('learnerId'),'индивидуальный ученик')
+                    pin_reasons[row['lessonId']]=f'. В это время у учителя индивидуальное занятие ({alias}).'
+                elif entry['kind']=='primary':
+                    pin_reasons[row['lessonId']]='. В это время у учителя урок в начальной школе.'
     for result in candidates:
         active=list(result['actions'])
         unfulfilled=[]
@@ -1084,7 +1124,9 @@ def _partial_result(state,day,actions,solver_available):
             try:valid=not condition_problems(state,day,active+[action],result)
             except AssistantError:valid=False
             if valid:active.append(action)
-            else:unfulfilled.append(_optional_label(state,action,labels_from))
+            else:
+                reason=pin_reasons.get(action.get('lessonId'),'') if action['type']=='pin_lesson' else ''
+                unfulfilled.append(_optional_label(state,action,labels_from)+reason)
         result['actions']=canonical_actions(active)
         result['unfulfilled']=list(dict.fromkeys(unfulfilled))
     checked=[result for result in candidates if not condition_problems(state,day,result['actions'],result)]
@@ -1184,12 +1226,19 @@ def save_absences(state,day,actions):
 
 def commit(state, day, actions, result, *, reason='Перестановки по условиям помощника', save_version=False):
     from .day_conditions import release_old_pins,save_requirements
-    errors = condition_problems(state, day, actions, result)
+    checked=state
+    if moves:=result.get('individualMoves'):
+        from .individual_day import shifted,shifts_for_pins
+        if moves!=shifts_for_pins(state,day,result.get('requestedActions',actions)):
+            raise AssistantError('Условия для переноса индивидуального занятия изменились. Повторите подбор.')
+        checked=shifted(state,day,moves)
+    errors = condition_problems(checked, day, actions, result)
     if errors:
         raise AssistantError('Вариант не прошёл проверку: ' + ' '.join(errors[:3]))
     if any(l.get('classHour') for l in result['after']):
         from .class_hours import ensure_subject
         ensure_subject(state)
+    if checked is not state:state['externalDays']=checked['externalDays']
     save_absences(state,day,actions)
     state.setdefault('assistantConditions',{})[day]=deepcopy(actions)
     _apply_individual_cancellations(state,day,actions)

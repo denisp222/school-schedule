@@ -553,7 +553,7 @@ def validate_state(raw: dict, *, check_collisions: bool = True) -> dict:
             adapter=TypeAdapter(list[Action])
             for day,rows in conditions.items():
                 try:
-                    if parse_date(day).weekday()>4 or not isinstance(rows,list) or len(rows)>24:raise ValueError()
+                    if parse_date(day).weekday()>4 or not isinstance(rows,list) or len(rows)>64:raise ValueError()
                     base_rows=base_for_day(state,day)
                     day_rows=state['days'].get(day,[])
                     lesson_ids={l['id'] for l in base_rows+day_rows}

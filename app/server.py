@@ -332,8 +332,8 @@ def update_day_requirements(day: str, body: dict):
 
     day=require_day(day)
     rows=body.get('requirements')
-    if not isinstance(rows,list) or len(rows)>24 or any(not isinstance(row,dict) for row in rows):
-        raise ValueError('Укажите до 24 условий на день.')
+    if not isinstance(rows,list) or len(rows)>64 or any(not isinstance(row,dict) for row in rows):
+        raise ValueError('Укажите до 64 условий на день.')
 
     def change(state):
         known=canonical_actions(requirements_for(state,day))
@@ -383,6 +383,7 @@ def _repair_summary(result: dict) -> dict:
         "message": result.get("message"),
         "changes": changes,
         "cancelled": result.get("cancelled") or [],
+        "otherCancellations": result.get('otherCancellations',[]),
         "groupLosses": result.get("groupLosses") or [],
         "otherChanges": result.get("otherChanges") or {},
         "warnings": result.get("warnings") or [],

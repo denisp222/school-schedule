@@ -123,15 +123,72 @@ function editCycle() {
   openSheet({title:'Четыре недели по кругу',body:`<p class="assistant-note">Задайте понедельник первой недели. Затем автоматически идут вторая, третья, четвёртая и снова первая.</p><label class="field"><span>Понедельник первой недели</span><input class="input" name="anchor" type="date" required value="${esc(cycle?.anchor||mondayOf(EXTRAS.week))}"></label>`,foot:button('Отмена','close-sheet','ghost')+'<button class="btn primary" type="submit">Сохранить цикл</button>',submit:async form=>{await extraWork('/extras/cycle',{anchor:new FormData(form).get('anchor')},'Цикл сохранён.',()=>closeSheet());}});
 }
 
+function openIndividualDay(initialId) {
+  const {date,revision,day}=S;
+  const pupils=(S.data.individualLearners || []).map(pupil=>({
+    ...pupil, entries:day.externalActivities.filter(r=>r.kind==='individual' && r.learnerId===pupil.id)
+      .sort((a,b)=>a.first-b.first)
+  })).filter(p=>p.entries.length);
+  const explicit=(S.data.externalDays?.[date] || []).filter(r=>r.cancelled);
+  openModal({
+    title:'Индивидуальные занятия',sub:fmtDate(date)+' · '+day.cycleWeek+'-я неделя',
+    body:`<div class="pupil-day">
+      <label class="field"><span>Что сделать с уроками выбранных учеников</span>
+        <select class="input" id="pupil-day-mode"><option value="cancel">Отменить на весь день</option>
+        <option value="return">Вернуть отменённые вручную</option></select>
+      </label>
+      <div id="pupil-day-list"></div>
+      <p class="quiet">Изменения действуют только на эту дату. Уроки класса и занятия следующих недель сохранятся. Отсутствие учителя остаётся в силе.</p>
+      <div id="pupil-day-error" role="alert" hidden class="form-error"></div>
+    </div>`,
+    foot:button('Закрыть','close-modal','ghost')+'<button type="button" class="btn primary" id="pupil-day-save" disabled>Выберите ученика</button>'
+  });
+  const list=$('#pupil-day-list'), mode=$('#pupil-day-mode'), save=$('#pupil-day-save'), error=$('#pupil-day-error');
+  const chosen=()=>[...list.querySelectorAll('input:checked')].map(input=>input.value);
+  const matches=r=>mode.value==='cancel' ? !r.cancelled : explicit.some(e=>e.id===r.id);
+  function summary() {
+    const ids=chosen();
+    const count=pupils.filter(p=>ids.includes(p.id)).flatMap(p=>p.entries.filter(matches)).length;
+    save.disabled=!count;
+    save.textContent=count ? (mode.value==='cancel'?'Отменить занятия':'Вернуть занятия')+' ('+count+')' : 'Выберите ученика';
+    error.hidden=true;
+  }
+  function draw() {
+    list.innerHTML=pupils.map(p=>{
+      const active=p.entries.filter(matches);
+      return `<label class="pupil-day-row check">
+        <input type="checkbox" value="${esc(p.id)}" ${active.length ? p.id===initialId?'checked':'' : 'disabled'}>
+        <span><strong>${esc(p.name)}</strong><small>${esc(individualLabel(p.id))} · ${active.length ?
+          '№ '+active.map(r=>r.first).join(', ') : mode.value==='cancel'?'Нет активных уроков':'Нет ручных отмен'}</small></span>
+        <span class="pupil-day-periods">${p.entries.map(r=>`<span class="${r.cancelled?'off':''}" title="${esc([subjectShort(r.subjectId),nameOf('teachers',r.teacherId)].join(' · '))}">${r.first}</span>`).join('')}</span>
+      </label>`;
+    }).join('');
+    summary();
+  }
+  mode.addEventListener('change',draw);
+  list.addEventListener('change',summary);
+  save.addEventListener('click',async()=>{
+    const learnerIds=chosen(),cancelled=mode.value==='cancel';
+    if(!learnerIds.length)return;
+    try {
+      const response=await withScheduleCalculation('Сохраняем изменения',()=>api('/extras/individual-day',{revision,date,learnerIds,cancelled}));
+      S.data=response.state;S.revision=response.revision;S.day=response.day;
+      closeModal();render();toast('Индивидуальные занятия обновлены на '+fmtDate(date)+'.');
+    } catch (e) {error.textContent=e.message;error.hidden=false;}
+  });
+  draw();
+}
+
 function editExternalDay(id) {
   const row=S.day.externalActivities.find(r=>r.id===id);if(!row)return;
   const max=row.kind==='individual'?8:7;
-  openSheet({title:row.label,sub:'Изменение только на '+fmtDate(S.date),body:`<label class="field"><span>Урок</span><select class="input" name="period">${Array.from({length:max},(_,i)=>i+1).map(p=>`<option value="${p}" ${p===row.first?'selected':''}>${p}</option>`).join('')}</select></label><label class="field"><span>Кабинет</span><select class="input" name="roomId"><option value="">Не указан</option>${S.data.rooms.map(r=>`<option value="${esc(r.id)}" ${r.id===row.roomId?'selected':''}>${esc(r.name)}</option>`).join('')}</select></label><label class="check"><input type="checkbox" name="cancelled" ${row.cancelled?'checked':''}>Отменить занятие на этот день</label>${row.kind==='individual'?'<label class="check"><input type="checkbox" name="allowEighth" '+(row.allowEighth?'checked':'')+'>Разрешить восьмой урок этому занятию</label>':''}`,foot:button('Отмена','close-sheet','ghost')+'<button class="btn primary" type="submit">Сохранить на дату</button>',submit:async form=>{const d=new FormData(form),p=Number(d.get('period'));await extraWork('/extras/day',{date:S.date,record:{...row,first:p,last:p,roomId:d.get('roomId'),cancelled:d.has('cancelled'),allowEighth:d.has('allowEighth')}},'Изменение сохранено на дату.',()=>closeSheet());render();}});
+  openSheet({title:row.learnerId?individualLabel(row.learnerId)+' · '+subjectShort(row.subjectId):row.label,sub:'Изменение только на '+fmtDate(S.date),body:`<label class="field"><span>Урок</span><select class="input" name="period">${Array.from({length:max},(_,i)=>i+1).map(p=>`<option value="${p}" ${p===row.first?'selected':''}>${p}</option>`).join('')}</select></label><label class="field"><span>Кабинет</span><select class="input" name="roomId"><option value="">Не указан</option>${S.data.rooms.map(r=>`<option value="${esc(r.id)}" ${r.id===row.roomId?'selected':''}>${esc(r.name)}</option>`).join('')}</select></label><label class="check"><input type="checkbox" name="cancelled" ${row.cancelled?'checked':''}>Отменить занятие на этот день</label>${row.kind==='individual'?'<label class="check"><input type="checkbox" name="allowEighth" '+(row.allowEighth?'checked':'')+'>Разрешить восьмой урок этому занятию</label>':''}`,foot:(row.learnerId?button('Все занятия за день','individual-day','ghost','', 'data-id="'+esc(row.learnerId)+'"'):'')+button('Отмена','close-sheet','ghost')+'<button class="btn primary" type="submit">Сохранить на дату</button>',submit:async form=>{const d=new FormData(form),p=Number(d.get('period'));await extraWork('/extras/day',{date:S.date,record:{...row,first:p,last:p,roomId:d.get('roomId'),cancelled:d.has('cancelled'),allowEighth:d.has('allowEighth')}},'Изменение сохранено на дату.',()=>closeSheet());render();}});
 }
 
 document.addEventListener('click',async e=>{
   const n=e.target.closest('[data-action]');if(!n)return;
   try {
+    if(n.dataset.action==='individual-day') {closeSheet();openIndividualDay(n.dataset.id);}
     if(n.dataset.action==='individual-learner')editIndividualLearner(n.dataset.id);
     if(n.dataset.action==='individual-cycle')editCycle();
     if(n.dataset.action==='extra-open-day')editExternalDay(n.dataset.id);

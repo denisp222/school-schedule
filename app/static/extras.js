@@ -86,7 +86,7 @@ async function extraWork(path,body,message,after) {
     const result=await api(path,{revision:S.revision,week:EXTRAS.week,...body});
     S.data=result.state;S.revision=result.revision;EXTRAS.payload=result;EXTRAS.loaded=S.revision+':'+EXTRAS.week;
     after?.(result);await loadDay();toast(message);
-  }catch(error){EXTRAS.error=error.message;}
+  }catch(error){EXTRAS.error=error.message;if(S.page!=='extras')toast(error.message,'error');}
   finally{EXTRAS.pending=false;if(S.page==='extras')render();}
 }
 

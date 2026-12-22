@@ -2,6 +2,25 @@
    Расписание. Warm surfaces, graphite navigation and terracotta actions.
    ========================================================================== */
 
+.pupil-day { display:grid; gap:1.15rem; }
+.pupil-day .pupil-day-row {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center;
+  padding:.9rem .8rem; gap:.85rem; border-bottom:1px solid var(--line); cursor:pointer;
+}
+.pupil-day-row:hover { background:var(--card-2); }
+.pupil-day-row:has(:checked) { background:var(--terra-soft); }
+.pupil-day-row:has(:disabled) { color:var(--muted); cursor:default; }
+.pupil-day-row small { display:block; margin-top:.3rem; color:var(--muted); }
+.pupil-day-periods { display:flex; flex-wrap:wrap; gap:.3rem; max-width:12rem; justify-content:end; }
+.pupil-day-periods span {
+  display:grid; place-items:center; background:var(--forest); color:var(--card);
+  width:1.75rem; height:1.75rem; border-radius:.4rem; font-variant-numeric:tabular-nums;
+}
+.pupil-day-periods .off { background:var(--cancel-chip); color:var(--cancel-ink); text-decoration:line-through; }
+.assistant-cancel-list { padding:.85rem 1rem; margin:.65rem 0; background:var(--paper-2); border-radius:.65rem; }
+.assistant-cancel-list ul { display:grid; gap:.35rem; padding-left:1.15rem; margin:.5rem 0 0; }
+.assistant-move-permission { margin:.85rem 0; line-height:1.5; }
+
 :root {
   --ink: #272735;
   --ink-2: #494855;

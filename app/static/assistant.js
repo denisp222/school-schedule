@@ -94,6 +94,39 @@ function assistantPreview() {
   return `<div class="assistant-actions">${button('Посмотреть варианты в расписании','assistant-show-preview','primary')}</div>`;
 }
 
+function reviewCancellations(response,date) {
+  const grouped=new Map();
+  const lessons=[...lessonsFor(date),...baseFor(date)];
+  for(const action of response.actions || []) {
+    if(action.type==='cancel_individual') {
+      grouped.set(individualLabel(action.learnerId),externalForDate(date)
+        .filter(row=>!row.cancelled && row.learnerId===action.learnerId).map(row=>row.first));
+    }
+    if(action.type!=='cancel_lesson')continue;
+    const lesson=lessons.find(l=>l.id===action.lessonId);
+    if(!lesson)continue;
+    const key=namesOf('classes',lesson.classIds);
+    if(!grouped.has(key))grouped.set(key,[]);
+    grouped.get(key).push(lesson.period);
+  }
+  if(!grouped.size)return '';
+  return `<div class="assistant-cancel-list"><strong>Отмена на ${esc(fmtDate(date))}</strong><ul>${[...grouped].map(([label,slots])=>
+    `<li>${esc(label)} · ${slots.length?'№ '+[...new Set(slots)].sort((a,b)=>a-b).join(', '):'нет активных занятий'}</li>`).join('')}</ul></div>`;
+}
+
+function individualPermission(request,date) {
+  if(!request?.actions?.some(r=>r.type==='pin_lesson') || !externalForDate(date).some(r=>r.kind==='individual' && !r.cancelled))return '';
+  return `<label class="check assistant-move-permission"><input type="checkbox" id="allow-individual-moves">
+    Разрешить сдвиг индивидуального занятия в этот день, если учитель занят в нужное время</label>`;
+}
+
+function reviewQuestion(text) {
+  const teacher=text.includes('Проверьте предметы в карточке учителя') &&
+    S.data.teachers.find(t=>text.includes(' · '+t.name.replace(/\.$/,'')+'. '));
+  return notice(text,'warn')+(teacher ? button('Предметы учителя · '+teacher.name,'edit-entity','small ghost','',
+    'data-kind="teachers" data-id="'+esc(teacher.id)+'"') : '');
+}
+
 function renderAssistant() {
   const a = S.ai;
   if (!a.date) a.date = S.date;
@@ -117,7 +150,7 @@ function renderAssistant() {
           : `<label class="field"><span>День изменений</span><input class="input" id="assistant-date" type="date" value="${esc(a.date)}" ${a.pending ? 'disabled' : ''}></label>`}
       </div>
       ${annual ? '<p class="assistant-base-hint">Постоянные правки сначала сохраняются в редакторе. Дату их введения можно выбрать позже.</p>' : ''}
-      ${!ready ? notice('Справка по программе и просмотр нагрузки работают без ключа. Для сложных просьб подключите помощника в настройках.') : ''}
+      ${!ready ? notice('Справка, просмотр нагрузки и простые отмены работают без ключа. Для сложных просьб подключите помощника в настройках.') : ''}
       ${currentConditions.length ? `<div class="assistant-existing"><p>Сохранённые условия этого дня учитываются и при обычном подборе.</p><ul>${currentConditions.map(row => `<li>${esc(assistantConditionLabel(row))}</li>`).join('')}</ul>${button('Снять условия дня', 'assistant-clear-conditions', 'ghost')}</div>` : ''}
       <div class="assistant-conversation" aria-label="Диалог с помощником">
         ${a.messages.map(m => `<article class="assistant-message ${m.role === 'user' ? 'from-user' : ''}"><strong>${m.role === 'user' ? 'Вы' : 'AI-помощник'}</strong><p>${esc(m.text || m.content)}</p></article>`).join('')}
@@ -126,10 +159,13 @@ function renderAssistant() {
       ${annual && response ? renderAnnualAssistantResponse(response) : ''}
       ${response && !response.program && !annual ? `<section class="assistant-understood" aria-labelledby="assistant-understood-title">
         <h2 id="assistant-understood-title">${needsReview?'Нужно уточнить':'Проверьте условия'}</h2>
-        ${response.questions.map(s => notice(s, 'warn')).join('')}
+        ${response.questions.map(reviewQuestion).join('')}
         ${response.unsupported.map(s => notice(s, 'warn')).join('')}
+        ${needsReview && response.turnId ? button('Проверить заново без запроса к AI','assistant-recheck','small ghost','',a.pending?'disabled':'') : ''}
+        ${reviewCancellations(response,a.date)}
         ${response.labels.length ? `<details ${response.labels.length<6?'open':''}><summary>Условия: ${response.labels.length}</summary><ul>${response.labels.map(s => `<li>${esc(s)}</li>`).join('')}</ul></details>` : ''}
-        ${!a.preview?.variants?.length && a.replay ? `
+        ${a.replay ? `
+          ${individualPermission(a.replay,a.date)}
           ${needsReview?'<p class="assistant-note">Подбор учтёт условия из списка. Пункты выше останутся на проверку.</p>':''}
           <div class="assistant-actions">
             ${button(needsReview?'Подобрать по подтверждённым условиям':'Условия верны, подобрать варианты',
@@ -140,6 +176,8 @@ function renderAssistant() {
       ${assistantPreview()}
       ${a.replay && (!response || response.program?.insight && !a.preview?.variants?.length) ? `<section class="assistant-understood">
         <h2>Условия из диалога</h2>
+        ${reviewCancellations(a.replay,a.date)}
+        ${individualPermission(a.replay,a.date)}
         ${a.replay.labels?.length ? `<details><summary>Посмотреть условия</summary><ul>${a.replay.labels.map(label=>`<li>${esc(label)}</li>`).join('')}</ul></details>` : ''}
         <div class="assistant-actions">
           ${button('Повторить подбор','assistant-replay','primary','',a.pending?'disabled':'')}
@@ -250,7 +288,7 @@ async function sendAssistant(form) {
     const result=await api('/assistant/interpret',{revision:S.revision,date:a.date,message,threadId:a.threadId,programContext:!!(a.response?.program||a.programContext),
       history:a.messages.filter(m=>!m.error && !m.notice).slice(-10).map(({role,content})=>({role,content}))});
     a.threadId=result.threadId;a.programContext=!!result.program;
-    if(!result.program?.insight)a.replay=result.actions?.length?{id:result.turnId,labels:result.labels,actions:result.actions}:null;
+    if(!result.program?.insight)a.replay=result.actions?.length?{id:result.turnId,labels:result.labels,actions:result.actions,revision:result.revision}:null;
     a.messages.push({role: 'user', content: message});
     const content = JSON.stringify({ date: result.date, reply: result.reply, actions: result.actions,
       questions: result.questions, unsupported: result.unsupported });
@@ -304,8 +342,18 @@ async function openAssistantThread(id) {
   const plan=last?.response?.program?.insight
     ? [...thread.turns].reverse().find(turn=>!turn.response?.program?.insight) : last;
   if(plan?.response?.actions?.length)a.replay={id:plan.id,labels:plan.response.labels,actions:plan.response.actions};
-  if(last?.response && last.status!=='applied')a.response={questions:[],unsupported:[],labels:[],...last.response};
+  if(last?.response && last.status!=='applied')a.response={questions:[],unsupported:[],labels:[],...last.response,turnId:last.id};
   render();
+}
+
+async function recheckTurn(turnId) {
+  const a=S.ai;
+  const checked=await api('/assistant/recheck',{revision:S.revision,threadId:a.threadId,turnId});
+  if(a.threadId!==checked.threadId || S.revision!==checked.revision)return;
+  a.preview=null;
+  a.response=checked;
+  a.replay=checked.actions.length ? {...checked,id:turnId} : null;
+  return checked;
 }
 
 function previewSelected() {
@@ -381,7 +429,7 @@ function schedulePreviewBar() {
     ? `<p class="assistant-note">${proven?'Минимум перестановок подтверждён при заданных условиях.':'Основной вариант в подборе.'}</p>`:'';
   const classHours=v.stats?.classHours?`<p class="assistant-note">Классных часов: ${v.stats.classHours}${v.stats.classHourClasses>v.stats.classHours?' · классов: '+v.stats.classHourClasses:''}</p>`:'';
   const substitutions=v.stats?.substitutions?`<p class="assistant-note">Уроков с заменой преподавателя: ${v.stats.substitutions}</p>`:'';
-  const alerts=(v.warnings || []).filter(text=>text.startsWith('Классный час') || text.startsWith('Резервный вариант'));
+  const alerts=(v.warnings || []).filter(text=>text.startsWith('Классный час') || text.startsWith('Резервный вариант') || text.includes('→') && text.includes('урок'));
   if(v.stats?.classGapDetails?.length)alerts.push('Окна: '+v.stats.classGapDetails.map(row=>`${row.className} — ${row.periods.join(', ')} ур.`).join('; '));
   if(v.stats?.youngerLate)alerts.push('В этом варианте у 5–6 классов остаются уроки позже обычного окончания дня.');
   const warnings=alerts.map(text=>notice(text,'warn')).join('');
@@ -396,6 +444,8 @@ function schedulePreviewBar() {
   return `<section class="schedule-preview-bar" aria-label="Предпросмотр расписания">
     <div class="preview-heading"><h2>${esc(title)}</h2><span>Предпросмотр</span></div>
     ${proof}${classHours}${substitutions}${warnings}${unmet}
+    ${v.stats?.requestedCancelled ? `<p class="assistant-note">По вашим условиям отменено ${v.stats.requestedCancelled} занятий. Дополнительно при подборе — ${v.stats.otherCancelled}.</p>` : ''}
+    ${v.stats?.otherCancelled && v.otherCancellations?.length ? `<details class="preview-diff"><summary>Какие ещё уроки сняты (${v.otherCancellations.length})</summary><ul>${v.otherCancellations.map(l=>`<li>${esc(namesOf('classes',l.classIds))} · ${l.period}-й · ${esc(subjectShort(l.subjectId))} · ${esc(namesOf('teachers',l.teacherIds))}</li>`).join('')}</ul></details>` : ''}
     ${p.variants.length>1?`<div class="variant-strip">${p.variants.map((row,i)=>`<button type="button" class="variant-card ${row.id===v.id?'active':''}" data-action="preview-variant" data-id="${esc(row.id)}" aria-pressed="${row.id===v.id}">
       <span class="v-title">${i===0?'Основной вариант':'Вариант '+(i+1)}</span><span>${row.stats?.moved || 0} переставлено · ${row.stats?.cancelled || 0} отменено${row.stats?.externalCancelled?' · дополнительных уроков снято: '+row.stats.externalCancelled:''}${row.stats?.groupLosses ? ' · занятий подгрупп отменено: '+row.stats.groupLosses : ''}${row.stats?.classGapsAfter?' · есть окна':''}${row.stats?.joined?' · совместных: '+row.stats.joined:''}</span></button>`).join('')}</div>`:''}
     ${changes.length?`<details class="preview-diff" ${manual?'open':''}><summary>Изменения (${changes.length})</summary><div class="change-list">${changes.map(changeRow).join('')}</div></details>`
@@ -513,7 +563,21 @@ document.addEventListener('click', async e => {
     a.status = await api('/assistant/settings', {removeKey: true, model: a.status.model});
     a.connectionMessage = 'Ключ удалён с этого компьютера.';
   }, true);
+  if(action==='assistant-recheck')return assistantWork('Сверяем с расписанием…',()=>recheckTurn(a.response.turnId));
   if (['assistant-preview','assistant-replay','assistant-save-conditions'].includes(action)) {
+    if(a.replay && a.replay.revision!==S.revision) {
+      const old=a.replay;
+      try {
+        const checked=await recheckTurn(old.id);
+        if(!checked)return;
+        const keys=rows=>JSON.stringify(rows.map(row=>JSON.stringify(row,Object.keys(row).sort())).sort());
+        if(!a.replay || keys(checked.actions)!==keys(old.actions)) {
+          render();
+          toast('Условия изменились. Проверьте обновлённый список.');
+          return;
+        }
+      } catch(error) {toast(error.message,'error');return;}
+    }
     const replacements=(a.replay?.actions || []).filter(row=>row.type==='replace_teacher');
     const active=[...(S.data.dayRequirements?.[a.date] || []), ...(S.data.assistantConditions?.[a.date] || [])];
     const needsApproval=replacements.some(row=>!active.some(r=>r.type===row.type && r.lessonId===row.lessonId &&
@@ -525,6 +589,7 @@ document.addEventListener('click', async e => {
     }
     const saving=action==='assistant-save-conditions';
     const data={revision:S.revision,threadId:a.threadId,turnId:a.replay.id,
+      allowIndividualMoves:!saving && !!$('#allow-individual-moves')?.checked,
       confirmedOnly:action!=='assistant-preview',approveSubstitutions:needsApproval};
     return assistantWork(saving?'Сохраняем условия…':'Подбираем расписание…', async () => {
       if(saving) {

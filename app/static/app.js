@@ -684,6 +684,8 @@ function renderDay() {
         </div>
         <div class="toolbar-right">
           ${changedActions}
+          ${!S.preview && day.externalActivities?.some(r=>r.kind==='individual' && r.learnerId)
+            ? button('Индивидуальные занятия','individual-day','small ghost') : ''}
           ${S.preview?'':button(dayRequirementsLabel(),'day-requirements','small ghost','settings')}
           ${S.preview?'':button('Варианты дня','day-versions','small ghost','history')}
           ${day.externalChanges?.length?`<button class="text-btn" data-action="external-changes">Дополнительные изменения (${day.externalChanges.length})</button>`:''}
@@ -984,7 +986,7 @@ function openDayRequirements(fromRepair) {
       type === 'pin_lesson' ? item.lessonId === row.lessonId :
       [...item.lessonIds].sort().join() === row.lessonIds.join()
     ));
-    if (index < 0 && rows.length === 24) return showError('Можно сохранить до 24 условий на день.');
+    if (index < 0 && rows.length >= 64) return showError('Можно сохранить до 64 условий на день.');
     if (index < 0) rows.push(row);
     else rows[index] = row;
     drawList();

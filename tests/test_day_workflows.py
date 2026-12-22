@@ -152,6 +152,194 @@ def test_individual_aliases_require_disambiguation_and_teacher_scope_can_be_corr
     assert not any(r.get('learnerId')=='pupil-1' for r in resolved['actions'])
 
 
+def local_school():
+    state=window_school()
+    state['individualLearners'][0]['name']='Леснова'
+    state['individualLearners'][1]['name']='Речной'
+    return state
+
+
+@pytest.fixture
+def offline(tmp_path,monkeypatch):
+    from app import assistant_api
+    store=Store(tmp_path/'day.sqlite3',local_school)
+    monkeypatch.setattr(server,'store',store)
+    class Offline:
+        def status(self):return {'provider':'deepseek','model':'test','paidEnabled':False}
+        def interpret(self,*args,**kwargs):pytest.fail('Достаточно локального расписания')
+    monkeypatch.setattr(assistant_api,'connection',Offline)
+    return TestClient(server.app),store
+
+
+def test_surnames_without_keyword_follow_up_and_replay(offline):
+    from app.commitments import matching
+    client,store=offline
+    base={'revision':1,'date':DAY_WINDOW}
+    first=post(client,'/assistant/interpret',{**base,'message':'Отменить уроки в 5б с 5 по 7.'})
+    assert first['draftId'] and not first['questions']
+    body={**base,'threadId':first['threadId'],'message':'Отменить уроки на весь день у Лесновой и Речного.'}
+    for _ in range(2):
+        response=post(client,'/assistant/interpret',body)
+        assert not response['questions'] and not response['unsupported']
+        assert {a.get('lessonId') or a.get('learnerId') for a in response['actions']}=={
+            'fifth-5','fifth-6','pupil-1','pupil-2'}
+    option=post(client,'/assistant/replay',{**base,'threadId':first['threadId'],
+        'turnId':response['turnId']})['variants'][0]
+    assert option['stats']['externalCancelled']==3 and option['stats']['requestedCancelled']==2
+    assert len(matching(store.read()['state'],DAY_WINDOW))==3
+    result=post(client,'/assistant/apply',{'revision':1,'previewId':option['previewId']})
+    assert not matching(result['state'],DAY_WINDOW)
+    assert len(matching(result['state'],'2026-12-02'))==3
+    assert all(l['classIds']!=['b'] or l['period']<5 for l in result['day']['lessons'])
+
+
+def test_class_range_overrides_bad_model_ids_and_retains_other_requirements():
+    from app.day_request import ground_reply
+    state=local_school()
+    absent={'type':'teacher_absence','teacherId':'free','first':1,'last':2}
+    raw={'date':DAY_WINDOW,'reply':'','questions':['Отменить все уроки 5б или отдельные предметы?',
+        'Какой кабинет выбрать?'],'unsupported':[],'actions':[absent]+[
+            {'type':'cancel_lesson','lessonId':ident} for ident in ('fifth-1','ninth-1','fifth-5')]}
+    grounded=ground_reply(raw,state,DAY_WINDOW,['Отменить уроки в 5 б с 5 по 7.'])
+    assert grounded['questions']==['Какой кабинет выбрать?']
+    assert absent in grounded['actions']
+    assert {a['lessonId'] for a in grounded['actions'] if a['type']=='cancel_lesson'}=={'fifth-5','fifth-6'}
+    both=ground_reply(raw,state,DAY_WINDOW,['Снять занятия на весь день у 5б и 9 б классов.','5б уроки оставить'])
+    assert {a['lessonId'] for a in both['actions'] if a['type']=='cancel_lesson'}=={'ninth-1','ninth-2','ninth-3'}
+
+
+@pytest.mark.parametrize('message',[
+    'Не отменять уроки Лесновой.', 'Отменить третий урок у Лесновой.',
+    'Можно ли отменить все уроки у Лесновой?', 'Отменить 5б с 6 по 3.',
+    'Отменить математику у 5б.', 'Если Лесновой не будет, снять уроки.',
+    'Отменить все уроки у Лесновой и Неизвестного.',
+    'Отменить уроки в 5б кроме математики.', 'Отменить уроки у Лесновой на 2–3 уроках.',
+])
+def test_no_implicit_whole_day_cancellation(message):
+    from app.day_cancellations import resolve
+    assert not resolve(local_school(),DAY_WINDOW,[message]).actions()
+
+
+def test_date_and_group_words_do_not_widen_a_cancellation():
+    from app.day_cancellations import resolve
+    state=local_school()
+    def targets(text):return resolve(state,DAY_WINDOW,[text]).actions()
+    assert len(targets('Отменить уроки 9 б на 25 ноября.'))==3
+    assert len(targets('Отменить уроки в 9б на 25.11.2026.'))==3
+    assert len(targets('Отменить все индивидуальные занятия.'))==2
+    assert not targets('Отменить уроки 9б на 25 ноября 2027.')
+    assert not targets('Отменить уроки 9б на 26.11.2026.')
+    assert not targets('Отменить уроки у всех индивидуальников 5я.')
+    assert not targets('Отменить все уроки у 9б и 5я.')
+
+
+def test_offline_confirmation_keeps_list_and_does_not_apply(offline):
+    client,store=offline
+    base={'revision':1,'date':DAY_WINDOW}
+    first=post(client,'/assistant/interpret',{**base,'message':'Отменить уроки у Лесновой.'})
+    reply=post(client,'/assistant/interpret',{**base,'threadId':first['threadId'],'message':'Всё верно!'})
+    assert first['actions']==reply['actions']==[{'type':'cancel_individual','learnerId':'pupil-1'}]
+    assert not reply['questions'] and store.read()['revision']==1
+
+
+def test_recheck_an_unresolved_old_turn_without_model_or_mutation(offline):
+    client,store=offline
+    log=AssistantHistory(store)
+    thread,turn=log.start(None,DAY_WINDOW,'Отменить уроки на весь день у Лесновой и Речного.')
+    old='Для отмены индивидуальных занятий укажите ученика и подтвердите отмену всех его занятий на эту дату.'
+    log.finish(turn,{'date':DAY_WINDOW,'reply':'Уточните ученика.','questions':[old],'unsupported':[],'actions':[]})
+    payload={'threadId':thread,'turnId':turn,'revision':1}
+    reviewed=post(client,'/assistant/recheck',payload)
+    assert not reviewed['questions'] and len(reviewed['labels'])==2
+    assert {row['learnerId'] for row in reviewed['actions']}=={'pupil-1','pupil-2'}
+    assert log.get(thread)['turns'][0]['response']['questions']==[old]
+    assert client.post('/api/assistant/recheck',json={**payload,'revision':0}).status_code==409
+    option=post(client,'/assistant/replay',payload)['variants'][0]
+    assert option['stats']['externalCancelled']==3 and store.read()['revision']==1
+
+
+def test_ordered_pins_grade_scope_and_distinct_subjects():
+    from app.day_request import lesson_requests, _subject_mentions
+    state=school()
+    state['classes'][1]['name']='8б'
+    state['subjects'].extend({'id':ident,'name':name} for ident,name in [
+        ('chem','Химия'),('elective','Химия в задачах'),('literature','Литература'),
+        ('native','Родная литература'),('prob','Вероятность и статистика')])
+    assert _subject_mentions(state,'родную литературу')=={'native'}
+    assert _subject_mentions(state,'вероятнось')=={'prob'}
+    assert _subject_mentions(state,'математику и химию')=={'math','chem'}
+    for row in state['baseLessons']:
+        if row['period']==1 or row['id']=='b-3':row['subjectId']='chem'
+    def slots(*texts):
+        return {r['lessonId']:r['period'] for r in lesson_requests(state,DAY,texts)[0]}
+    assert slots('Учитель b не будет 1 и 2 уроки.','8б и 8а химию переставить на 6 и 7 уроки.')=={'b-1':6,'a-1':7}
+    assert not slots('8б и 8а математику и химию переставить на 6 и 7 уроки.')
+    state['baseLessons']=[row for row in state['baseLessons'] if row['id']!='b-3']
+    assert slots('6-м уроком поставить в 8-х классах химию.')=={'a-1':6,'b-1':6}
+    from app.day_request import ground_reply
+    state['classes'].append({'id':'c','name':'8в'})
+    state['baseLessons'].append({**state['baseLessons'][0],'id':'c-1','classIds':['c']})
+    raw={'date':DAY,'reply':'','questions':['Какой предмет поставить в восьмых классах на 6-м уроке?'],
+         'actions':[],'unsupported':[]}
+    messages=['6-м уроком поставить в 8-х классах химию.']
+    all_classes=ground_reply(raw,state,DAY,messages)
+    assert not all_classes['questions'] and len(all_classes['actions'])==3
+    subset=ground_reply(all_classes,state,DAY,messages+['Химию закрепить на 6-м уроке 8а и 8в.'])
+    assert {a['lessonId'] for a in subset['actions']}=={'a-1','c-1'}
+
+
+def test_learner_identifiers_and_names_are_masked_in_message_and_history():
+    import json
+    state=local_school()
+    state['individualLearners'][0]['id']='named-learner'
+    for row in state['externalActivities']:
+        if row.get('learnerId')=='pupil-1':row['learnerId']='named-learner'
+    history=[{'role':'assistant','content':'{"learnerId":"named-learner"}'}]
+    text='Отменить уроки у Лесновой и Речного. Переставить другие занятия.'
+    prompt=json.dumps(ai_planner.messages_for(state,DAY_WINDOW,text,history,full_context=True),ensure_ascii=False)
+    assert 'Леснов' not in prompt and 'Речного' not in prompt and 'named-learner' not in prompt
+    assert 'инд 9б' in prompt
+
+
+def test_bulk_cancel_and_return_do_not_touch_base_or_other_pupils(offline):
+    from app.commitments import matching
+    client,store=offline
+    route='/extras/individual-day'
+    body={'date':DAY_WINDOW,'revision':1,'learnerIds':['pupil-1'],'cancelled':True}
+    assert client.post('/api'+route,json={**body,'learnerIds':['pupil-1','gone']}).status_code==422
+    before=store.read()['state']
+    result=post(client,route,body)
+    assert {r['id'] for r in matching(result['state'],DAY_WINDOW)}=={'other'}
+    assert result['state']['externalActivities']==before['externalActivities']
+    assert lessons_for_day(result['state'],DAY_WINDOW)==lessons_for_day(before,DAY_WINDOW)
+    returned=post(client,route,{**body,'revision':result['revision'],'cancelled':False})
+    assert len(matching(returned['state'],DAY_WINDOW))==3
+
+
+def test_pin_with_individual_shift_is_opt_in_atomic_and_dated(offline):
+    from app.commitments import matching
+    client,store=offline
+    history=AssistantHistory(store)
+    thread,turn=history.start(None,DAY_WINDOW,'Урок 9б перенести на первый.')
+    history.finish(turn,{'date':DAY_WINDOW,'reply':'','questions':[],'unsupported':[],
+        'actions':[{'type':'pin_lesson','lessonId':'ninth-3','period':1}]})
+    data={'threadId':thread,'turnId':turn,'revision':1}
+    fixed=post(client,'/assistant/replay',data)['variants'][0]
+    assert not fixed['day']['externalChanges'] and fixed['unfulfilled']
+    assert 'индивидуальное занятие' in fixed['unfulfilled'][0]
+    result=post(client,'/assistant/replay',{**data,'allowIndividualMoves':True})['variants'][0]
+    change=result['day']['externalChanges'][0]
+    assert change['before']['first']==1 and change['after']['first']!=1
+    assert change['before']['teacherId']==change['after']['teacherId']
+    assert any('→' in label for label in result['warnings'])
+    assert not result['unfulfilled']
+    assert matching(store.read()['state'],DAY_WINDOW,1)
+    saved=post(client,'/assistant/apply',{'revision':1,'previewId':result['previewId']})
+    assert not matching(saved['state'],DAY_WINDOW,1)
+    assert matching(saved['state'],'2026-12-02',1)
+    validate_state(saved['state'])
+
+
 def test_explains_selected_and_compares_saved_variants_without_changing_schedule(desk,monkeypatch):
     from app import assistant_api
     client,store=desk

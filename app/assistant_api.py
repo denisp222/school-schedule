@@ -160,8 +160,11 @@ def interpret(body: dict):
     thread_id,turn_id=log.start(body.get('threadId'),day,body.get('message'))
     try:
         from .absence_request import parse_absence_request
+        from .day_request import local_request
         local=(parse_absence_request(current['state'],day,body.get('message'))
                if not body.get('history') and not body.get('threadId') else None)
+        if local is None and (thread or not body.get('history')):
+            local=local_request(current['state'],day,body['message'],thread)
         if local is not None:raw,model=local,'Локальный разбор'
         else:raw,model=assistant.interpret(messages,expected_provider=status['provider'],expected_model=status['model'])
         raw=ai_planner.ground_joint_refusal(raw,current['state'],day,body.get('message',''),past)
@@ -169,6 +172,9 @@ def interpret(body: dict):
         draft,labels=ai_planner.review_interpretation(raw,current['state'],day,text)
         from .search_policy import canonical_actions
         draft['actions']=canonical_actions(draft['actions'])
+        if draft['actions']:
+            # Keep labels in exactly the same order as the canonical actions.
+            draft,labels=ai_planner.validate_interpretation(draft,current['state'],day,text)
     except Exception as exc:
         log.finish(turn_id,error=str(exc) if isinstance(exc,ValueError) else 'Не удалось обработать просьбу. Расписание не изменено.',status='error')
         raise
@@ -226,8 +232,19 @@ def calculate_previews(body,current,day,actions,*,omissions=(),track_requirement
     server=context()
     require_substitution_approval(body,current['state'],day,actions)
     turn=metadata.get('turnId')
+    source=current['state']
+    work_state=source
+    moves=[]
     try:
-        results=ai_planner.variants(current['state'],day,actions)
+        if turn and body.get('allowIndividualMoves') is True:
+            from .individual_day import shifts_for_pins,shifted,shift_labels
+            moves=shifts_for_pins(source,day,actions)
+            work_state=shifted(source,day,moves)
+        results=ai_planner.variants(work_state,day,actions)
+        if moves and not any(not r.get('unfulfilled') for r in results):
+            moves=[]
+            work_state=source
+            results=ai_planner.variants(source,day,actions)
         snapshot(body)
     except Exception as error:
         if turn:history().record_event(turn,'preview_error',message=str(error) if isinstance(error,ValueError) else
@@ -236,13 +253,16 @@ def calculate_previews(body,current,day,actions,*,omissions=(),track_requirement
     from .commitments import changes as external_changes
     summaries = []
     for i, result in enumerate(results):
+        if moves:
+            result={**result,'individualMoves':moves,
+                    'warnings':[*result.get('warnings',[]),*shift_labels(source,day,moves)]}
         if track_requirements:result={**result,'requestedActions':actions}
         if omissions:
             result={**result,'unfulfilled':list(dict.fromkeys([*result.get('unfulfilled',[]),*omissions]))}
         applied=result.get('actions',actions)
         token = remember(_previews, {'revision': current['revision'], 'date': day,
                                     'actions':applied,'result':result,**metadata})
-        work=ai_planner.prepared_state(current['state'],day,applied)
+        work=ai_planner.prepared_state(work_state,day,applied)
         work['days'][day]=deepcopy(result['after'])
         payload=server._day_payload(work,day)
         # Compare each option against today's current schedule, not just August.
@@ -260,7 +280,7 @@ def calculate_previews(body,current,day,actions,*,omissions=(),track_requirement
     return {'date':day,'variants':summaries,'revision':current['revision'],'message':message}
 
 
-def review_saved_request(body,current):
+def reviewed_turn(body,current):
     from .day_request import ground_reply
     from .model import absence_periods
     thread=history().get(str(body.get('threadId','')))
@@ -273,7 +293,7 @@ def review_saved_request(body,current):
             break
     else:
         raise ValueError('Запрос в диалоге не найден.')
-    if not response.get('actions'):
+    if not response or response.get('mode')=='annual' or response.get('program'):
         raise ValueError('Условия этого запроса ещё нуждаются в уточнении.')
     raw={key:response.get(key) for key in ('date','reply','actions','questions','unsupported')}
     state=current['state']
@@ -282,8 +302,22 @@ def review_saved_request(body,current):
         # A dated absence can be corrected in its register after applying the chat.
         raw['actions']=[row for row in raw['actions'] if row['type']!='teacher_absence' or
             set(range(row['first'],row['last']+1))<=absence_periods(state,row['teacherId'],day)]
-    draft,_=ai_planner.review_interpretation(raw,current['state'],day,'\n'.join(requests),replay=True)
-    return day,extend_requirements(state,day,draft['actions']),confirmed_omissions(body,draft),thread['id'],turn['id']
+    draft,labels=ai_planner.review_interpretation(raw,current['state'],day,'\n'.join(requests),replay=True)
+    return {**draft,'labels':labels,'threadId':thread['id'],'turnId':turn['id'],'revision':current['revision']}
+
+
+@router.post('/recheck')
+def recheck(body:dict):
+    """Re-evaluate saved requests locally after a correction or app update."""
+    return reviewed_turn(body,snapshot(body))
+
+
+def review_saved_request(body,current):
+    draft=reviewed_turn(body,current)
+    if not draft['actions']:
+        raise ValueError('Условия этого запроса ещё нуждаются в уточнении.')
+    day=draft['date']
+    return day,extend_requirements(current['state'],day,draft['actions']),confirmed_omissions(body,draft),draft['threadId'],draft['turnId']
 
 
 @router.post('/replay')
@@ -380,7 +414,7 @@ def substitution_preview(body:dict):
     ids={l['id'] for l in selected}
     actions=[r for r in requirements_for(state,day)
              if not (r['type']=='replace_teacher' and r['lessonId'] in ids)]+replacements
-    if len(actions)>24:raise ValueError('На день уже задано много условий. Снимите ненужные условия и повторите.')
+    if len(actions)>64:raise ValueError('На день уже задано много условий. Снимите ненужные условия и повторите.')
     return calculate_previews(body,current,day,actions,reason='Согласованная разовая замена',track_requirements=True)
 
 

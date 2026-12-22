@@ -140,6 +140,23 @@ def save_cycle(body: dict):
     return payload(server.store.mutate(server.require_revision(body),'Настроен четырёхнедельный цикл',change),body.get('week'))
 
 
+@router.post('/individual-day')
+def individual_day(body: dict):
+    from .individual_day import set_cancelled
+    server=context()
+    day=server.require_day(body.get('date',''))
+    ids=body.get('learnerIds')
+    cancel=body.get('cancelled')
+    if (not isinstance(ids,list) or not ids or not all(isinstance(k,str) and k for k in ids)
+            or type(cancel) is not bool):
+        raise ValueError('Выберите индивидуальных учеников и действие.')
+    def change(state):
+        set_cancelled(state,day,set(ids),cancel)
+    verb='Отменены' if cancel else 'Возвращены'
+    saved=server.store.mutate(server.require_revision(body),f'{verb} индивидуальные занятия на {day}',change)
+    return {**saved,'day':server._day_payload(saved['state'],day)}
+
+
 @router.post('/day')
 def save_day(body: dict):
     server=context();day=server.require_day(body.get('date',''));raw=body.get('record')

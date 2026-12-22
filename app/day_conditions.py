@@ -42,8 +42,8 @@ def extend_requirements(state,day,actions):
     remaining=[row for row in requirements_for(state,day) if scope(row) not in replaced
                and not (row['type']=='consecutive_lessons' and (sequences|removed).intersection(row['lessonIds']))]
     combined=canonical_actions([*remaining,*actions])
-    if len(reusable(combined))>24:
-        raise ValueError('Можно сохранить до 24 условий на день. Удалите лишние в разделе «Условия дня».')
+    if len(reusable(combined))>64:
+        raise ValueError('Можно сохранить до 64 условий на день. Удалите лишние в разделе «Условия дня».')
     return combined
 
 
